@@ -15,10 +15,10 @@ from urllib.parse import (
     urlencode,
 )
 
-import requests
 from bs4 import BeautifulSoup
 
 from sqlalchemy import text
+from app.core.http_client import HttpError, get_json as http_get_json, get_text
 from app.db.database import get_db
 from app.scripts.check_news_notifications import send_news_notification
 
@@ -177,15 +177,12 @@ def parse_cafef_date(value):
 
 
 def get_json(url, params=None):
-    """Gọi API CafeF."""
-    response = requests.get(
+    """Gọi API CafeF qua HTTP client có retry/timeout (Phase 02D)."""
+    return http_get_json(
         url,
         params=params,
         headers=HEADERS,
-        timeout=REQUEST_TIMEOUT,
     )
-    response.raise_for_status()
-    return response.json()
 
 
 
@@ -257,7 +254,7 @@ def get_news_list(
         return news_list
 
     except (
-        requests.RequestException,
+        HttpError,
         ValueError,
         TypeError,
     ):
@@ -306,15 +303,12 @@ def fetch_news_detail(source_url: str) -> dict:
     }
 
     try:
-        response = requests.get(
+        html = get_text(
             source_url,
             headers=headers,
-            timeout=20,
         )
-        response.raise_for_status()
-        response.encoding = response.apparent_encoding
 
-        soup = BeautifulSoup(response.text, "html.parser")
+        soup = BeautifulSoup(html, "html.parser")
 
         # --------------------------------------------------
         # 1. Tìm vùng nội dung bài viết
@@ -483,10 +477,11 @@ def fetch_news_detail(source_url: str) -> dict:
 
         return result
 
-    except requests.RequestException as exc:
-        logging.exception(
-            "Lỗi request khi lấy tin %s: %s",
+    except HttpError as exc:
+        logging.warning(
+            "Lỗi request khi lấy tin %s (status=%s): %s",
             source_url,
+            exc.status_code,
             exc,
         )
 

@@ -1,0 +1,4 @@
+# Dependency CHỈ dùng cho test local / CI (không cần trên VPS production).
+# Đã cài trong venv local của StockMateApi ở Phase 02A.
+pytest==9.2.0
+httpx==0.29.0

@@ -15,6 +15,7 @@ from app.core.security import (
     JWT_EXPIRE_MINUTES,
 )
 from app.utils.serializers import to_dict
+from app.utils.price_units import PriceUnit, add_vnd_fields
 
 router = APIRouter()
 @router.get("/api/stocks/{symbol}/price/latest")
@@ -35,15 +36,20 @@ def latest_price(symbol: str, db: Session = Depends(get_db)):
     if not price:
         raise HTTPException(404, "Chưa có dữ liệu giá")
 
+    price_data = to_dict(
+        price,
+        ["trading_date", "open_price", "high_price",
+         "low_price", "close_price", "adjusted_close",
+         "volume", "value_traded"]
+    )
+    # Phase 02D: field gốc giữ nguyên (nghìn VNĐ) — mobile hiện tại không đổi.
+    # Field `*_vnd` bổ sung để mobile chuyển đổi an toàn, tránh nhân 1000 hai lần.
     return {
         "symbol": stock.symbol,
         "name": stock.name,
-        **to_dict(
-            price,
-            ["trading_date", "open_price", "high_price",
-             "low_price", "close_price", "adjusted_close",
-             "volume", "value_traded"]
-        ),
+        "price_unit": PriceUnit.THOUSAND_VND.value,
+        **price_data,
+        **add_vnd_fields(price_data),
     }
 
 
@@ -84,17 +90,20 @@ def price_history(
         .limit(page_size)
     ).all()
 
+    items = []
+    for row in rows:
+        item = to_dict(
+            row,
+            ["trading_date", "open_price", "high_price",
+             "low_price", "close_price", "adjusted_close",
+             "volume", "value_traded"]
+        )
+        items.append(add_vnd_fields(item))
+
     return {
         "symbol": stock.symbol,
-        "items": [
-            to_dict(
-                row,
-                ["trading_date", "open_price", "high_price",
-                 "low_price", "close_price", "adjusted_close",
-                 "volume", "value_traded"]
-            )
-            for row in rows
-        ],
+        "price_unit": PriceUnit.THOUSAND_VND.value,
+        "items": items,
         "total": total,
         "page": page,
         "page_size": page_size,

@@ -69,7 +69,7 @@ def get_notifications(
     total = db.execute(
         text(f"""
             SELECT COUNT(*)
-            FROM stockmate.news
+            FROM news
             WHERE {where_clause}
         """),
         params,
@@ -85,7 +85,7 @@ def get_notifications(
                 summary,
                 published_at,
                 created_at
-            FROM stockmate.news
+            FROM news
             WHERE {where_clause}
             ORDER BY published_at DESC, id DESC
             LIMIT :page_size OFFSET :offset
@@ -122,7 +122,7 @@ def get_news_detail(
             thumbnail_url,
             content_type,
             created_at
-        FROM stockmate.news
+        FROM news
         WHERE id = :news_id
         LIMIT 1
         """),
@@ -144,7 +144,7 @@ def get_news_detail(
                 file_url,
                 file_type,
                 created_at
-            FROM stockmate.news_attachments
+            FROM news_attachments
             WHERE news_id = :news_id
             ORDER BY created_at DESC, id DESC
         """),
@@ -187,7 +187,7 @@ def get_news_categories(
                 description,
                 is_active,
                 created_at
-            FROM stockmate.news_categories
+            FROM news_categories
             {where_clause}
             ORDER BY id ASC
         """),

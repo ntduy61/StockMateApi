@@ -1,11 +1,13 @@
 
 import logging
-from datetime import datetime, time
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import requests
 from sqlalchemy import text
 
+from app.core.http_client import HttpError, RetryPolicy, get_json
+from app.core.market_calendar import is_market_open as calendar_is_market_open
 from app.db.database import get_db
 from app.scripts.check_price_alerts import send_expo_push
 
@@ -28,19 +30,9 @@ REQUEST_TIMEOUT = 10
 
 
 def is_market_open():
-    """Kiểm tra giờ giao dịch chứng khoán Việt Nam."""
+    """Kiểm tra giờ giao dịch theo lịch cấu hình được (MARKET_HOLIDAYS)."""
 
-    now = datetime.now(TIMEZONE)
-
-    if now.weekday() >= 5:
-        return False
-
-    current_time = now.time()
-
-    morning = time(9, 0) <= current_time <= time(11, 30)
-    afternoon = time(13, 0) <= current_time <= time(15, 0)
-
-    return morning or afternoon
+    return calendar_is_market_open()
 
 
 def to_float(value):
@@ -74,19 +66,19 @@ def get_cafef_realtime_price(session, symbol):
     """
 
     try:
-        response = session.get(
+        result = get_json(
             CAFEF_REALTIME_URL,
             params={"Symbol": symbol},
             headers={
                 "User-Agent": "Mozilla/5.0",
                 "Referer": f"{CAFEF_BASE_URL}/",
             },
-            timeout=REQUEST_TIMEOUT,
+            policy=RetryPolicy(
+                max_retries=2,
+                timeout=(5.0, float(REQUEST_TIMEOUT)),
+            ),
+            session=session,
         )
-
-        response.raise_for_status()
-
-        result = response.json()
 
         if not result.get("Success"):
             logging.warning(
@@ -137,10 +129,12 @@ def get_cafef_realtime_price(session, symbol):
             "change_percent": change_percent,
         }
 
-    except requests.RequestException:
-        logging.exception(
-            "Lỗi kết nối CafeF khi lấy giá %s",
+    except HttpError as exc:
+        logging.warning(
+            "Lỗi kết nối CafeF khi lấy giá %s (status=%s): %s",
             symbol,
+            exc.status_code,
+            exc,
         )
         return None
 
@@ -177,9 +171,9 @@ def check_price_alerts_watchlist():
                 FROM watchlists w
                 INNER JOIN stocks s
                     ON s.id = w.stock_id
-                INNER JOIN notification_settings ns
+                LEFT JOIN notification_settings ns
                     ON ns.user_id = w.user_id
-                WHERE ns.price_notification = 1
+                WHERE COALESCE(ns.price_notification, 1) = 1
                   AND s.status = 'ACTIVE'
             """)
         ).mappings().all()
@@ -391,6 +385,7 @@ def check_price_alerts_watchlist():
                             SELECT expo_push_token
                             FROM push_devices
                             WHERE user_id = :user_id
+                              AND is_active = 1
                               AND expo_push_token IS NOT NULL
                               AND expo_push_token != ''
                         """),

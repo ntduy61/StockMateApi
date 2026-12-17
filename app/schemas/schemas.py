@@ -1,6 +1,11 @@
 from decimal import Decimal
+from typing import Literal
 
 from pydantic import BaseModel, EmailStr, Field
+
+#: Hướng cảnh báo giá. Không có ``BOTH``: với cùng một ngưỡng ``UP OR DOWN``
+#: luôn đúng ⇒ cảnh báo kích hoạt ngay khi tạo.
+AlertDirection = Literal["UP", "DOWN"]
 
 
 class UserResponse(BaseModel):
@@ -47,11 +52,14 @@ class WatchlistCreate(BaseModel):
 class PriceAlertCreate(BaseModel):
     symbol: str = Field(min_length=1, max_length=20)
     target_price: Decimal = Field(gt=0)
+    #: Mặc định DOWN = hành vi legacy (cảnh báo khi giá giảm tới ngưỡng).
+    direction: AlertDirection = "DOWN"
 
 
 class PriceAlertUpdate(BaseModel):
     target_price: Decimal | None = Field(default=None, gt=0)
     is_enabled: bool | None = None
+    direction: AlertDirection | None = None
 
 class PushSendRequest(BaseModel):
     user_id: int

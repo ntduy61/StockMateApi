@@ -2,9 +2,9 @@
 # app/tasks/sync_info_stocks.py
 
 import logging
-import requests
 
 from sqlalchemy import text
+from app.core.http_client import HttpError, get_json
 from app.db.database import get_db
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -35,15 +35,11 @@ def get_company_info(symbol: str):
     }
 
     try:
-        response = requests.get(
+        result = get_json(
             CAFEF_API_URL,
             params={"Symbol": symbol.upper()},
             headers=headers,
-            timeout=15,
         )
-        response.raise_for_status()
-
-        result = response.json()
 
         if not result.get("Success") or not result.get("Data"):
             logging.warning(
@@ -62,10 +58,12 @@ def get_company_info(symbol: str):
             "web": data.get("Web"),
         }
 
-    except requests.RequestException:
-        logging.exception(
-            "Lỗi HTTP khi lấy thông tin mã %s",
+    except HttpError as exc:
+        logging.warning(
+            "Lỗi HTTP khi lấy thông tin mã %s (status=%s): %s",
             symbol,
+            exc.status_code,
+            exc,
         )
     except (ValueError, TypeError):
         logging.exception(
@@ -114,7 +112,7 @@ def get_info_stock():
     db = next(get_db())
 
     update_sql = text("""
-        UPDATE stockmate.stocks
+        UPDATE stocks
         SET website = COALESCE(:website, website),
             description = COALESCE(:description, description),
             url_logo = COALESCE(:url_logo, url_logo)
@@ -125,7 +123,7 @@ def get_info_stock():
         stocks = db.execute(
             text("""
                 SELECT id, symbol
-                FROM stockmate.stocks
+                FROM stocks
                 ORDER BY id
             """)
         ).mappings().all()

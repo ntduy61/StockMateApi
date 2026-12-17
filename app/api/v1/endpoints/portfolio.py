@@ -1,15 +1,19 @@
-
 from datetime import datetime, date, timedelta
 from decimal import Decimal, InvalidOperation
+import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Body, Query
 from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
+from app.core.sanitize import GENERIC_SERVER_ERROR, log_exception
 from app.db.database import get_db
 from app.models.models import User
 from app.core.security import get_current_user
 
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -22,13 +26,24 @@ ZERO = Decimal("0")
 
 
 def to_decimal(value, default=ZERO):
-    if value is None:
+    """Chuyển giá trị sang ``Decimal`` hữu hạn.
+
+    - ``None``/rỗng/không parse được ⇒ ``default``.
+    - ``NaN`` / ``Infinity`` ⇒ ``default`` (Phase 02C: trước đây ``Decimal('NaN')``
+      lọt qua validate rồi gây lỗi 500 khi ghi DB).
+    """
+    if value is None or isinstance(value, bool):
         return default
 
     try:
-        return Decimal(str(value))
-    except (InvalidOperation, ValueError):
+        number = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError, TypeError, AttributeError):
         return default
+
+    if not number.is_finite():
+        return default
+
+    return number
 
 
 def to_float(value):
@@ -136,6 +151,50 @@ def get_portfolio(db, portfolio_id, user_id):
     return dict(portfolio)
 
 
+def lock_portfolio(db, portfolio_id, user_id):
+    """Khoá row portfolio trong transaction hiện tại (Phase 02D).
+
+    Chỉ MariaDB/MySQL hỗ trợ ``FOR UPDATE``. SQLite (test offline) bỏ qua vì
+    bản thân SQLite đã serialize writer. Lock theo **đúng portfolio** nên không
+    serialize toàn hệ thống.
+    """
+    bind = db.get_bind()
+    dialect = getattr(getattr(bind, "dialect", None), "name", "")
+    suffix = " FOR UPDATE" if dialect in ("mysql", "mariadb") else ""
+    row = db.execute(
+        text(
+            "SELECT id FROM investment_portfolios "
+            "WHERE id = :portfolio_id AND user_id = :user_id LIMIT 1"
+            + suffix
+        ),
+        {"portfolio_id": portfolio_id, "user_id": user_id},
+    ).first()
+    if not row:
+        raise HTTPException(
+            status_code=404,
+            detail="Không tìm thấy danh mục đầu tư",
+        )
+    return True
+
+
+def _is_deadlock(exc: Exception) -> bool:
+    """Nhận diện deadlock/lock wait timeout của MariaDB (1213/1205)."""
+    if not isinstance(exc, OperationalError):
+        return False
+    orig = getattr(exc, "orig", None)
+    args = getattr(orig, "args", ()) or ()
+    # 1205: lock wait timeout, 1213: deadlock, 1020: record changed since read
+    # (REPEATABLE READ + locking read) — đều là xung đột ghi cần client thử lại.
+    return bool(args) and args[0] in (1020, 1205, 1213)
+
+
+def _raise_transaction_conflict() -> None:
+    raise HTTPException(
+        status_code=409,
+        detail="Danh mục đang được cập nhật bởi giao dịch khác. Vui lòng thử lại.",
+    )
+
+
 def get_fee_settings(db, portfolio_id):
     settings = db.execute(
         text("""
@@ -202,7 +261,7 @@ def calculate_fee_tax(
 # CALCULATE PORTFOLIO
 # =========================================================
 
-def calculate_portfolio(db, portfolio_id):
+def calculate_portfolio(db, portfolio_id, *, for_update: bool = False):
     """
     Tính holdings theo phương pháp giá vốn bình quân.
 
@@ -219,8 +278,14 @@ def calculate_portfolio(db, portfolio_id):
         JOIN stocks để lấy current_price.
     """
 
+    # Trong transaction ghi, dùng locking read để thấy dữ liệu ĐÃ COMMIT của
+    # request trước (REPEATABLE READ snapshot thường không thấy). Chỉ MariaDB.
+    dialect = getattr(getattr(db.get_bind(), "dialect", None), "name", "")
+    lock_suffix = " FOR UPDATE" if for_update and dialect in ("mysql", "mariadb") else ""
+
     transactions = db.execute(
-        text("""
+        text(
+            """
             SELECT
                 id,
                 portfolio_id,
@@ -235,7 +300,9 @@ def calculate_portfolio(db, portfolio_id):
             FROM investment_transactions
             WHERE portfolio_id = :portfolio_id
             ORDER BY transaction_date ASC, id ASC
-        """),
+            """
+            + lock_suffix
+        ),
         {"portfolio_id": portfolio_id}
     ).mappings().all()
 
@@ -305,7 +372,11 @@ def calculate_portfolio(db, portfolio_id):
             if holding["quantity"] == 0:
                 holding["cost_value"] = ZERO
 
-    # Chỉ giữ các mã còn số lượng
+    # Chỉ giữ các mã còn sống để tính giá thị trường...
+    realized_all_symbols = sum(
+        (holding["realized_profit"] for holding in holdings.values()), ZERO
+    )
+
     holdings = {
         symbol: holding
         for symbol, holding in holdings.items()
@@ -392,8 +463,6 @@ def calculate_portfolio(db, portfolio_id):
 
         total_quantity += quantity
         total_cost += cost_value
-        total_realized_profit += holding["realized_profit"]
-
         result.append({
             "symbol": symbol,
             "quantity": to_float(quantity),
@@ -417,6 +486,8 @@ def calculate_portfolio(db, portfolio_id):
     total_unrealized_result = (
         None if has_missing_price else to_float(total_unrealized_profit)
     )
+
+    total_realized_profit = realized_all_symbols
 
     return {
         "holdings": result,
@@ -538,7 +609,7 @@ def update_portfolio(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    get_portfolio(db, portfolio_id, current_user.id)
+    lock_portfolio(db, portfolio_id, current_user.id)
 
     name = str(data.get("name") or "").strip()
 
@@ -578,7 +649,7 @@ def delete_portfolio(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    get_portfolio(db, portfolio_id, current_user.id)
+    lock_portfolio(db, portfolio_id, current_user.id)
 
     db.execute(
         text("""
@@ -654,7 +725,9 @@ def create_transaction(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    get_portfolio(db, portfolio_id, current_user.id)
+    # Lock row portfolio trước khi đọc holdings ⇒ hai request SELL đồng thời
+    # bị serialize theo đúng portfolio, không thể cùng thấy quantity cũ.
+    lock_portfolio(db, portfolio_id, current_user.id)
 
     symbol = validate_symbol(data.get("symbol"))
 
@@ -721,10 +794,12 @@ def create_transaction(
                 "portfolio_id": portfolio_id,
                 "symbol": symbol,
                 "transaction_type": transaction_type,
-                "quantity": quantity,
-                "price": price,
-                "fee": fee,
-                "tax": tax,
+                # Bind dạng float: DECIMAL(18,4) của MariaDB tự làm tròn 4 chữ số;
+                # tránh lỗi SQLAlchemy+SQLite không bind được Decimal (test offline).
+                "quantity": float(quantity),
+                "price": float(price),
+                "fee": float(fee),
+                "tax": float(tax),
                 "transaction_date": transaction_date,
                 "note": data.get("note")
             }
@@ -732,7 +807,7 @@ def create_transaction(
 
         # Kiểm tra lại lịch sử giao dịch.
         # Nếu bán vượt số lượng đang có thì rollback.
-        calculate_portfolio(db, portfolio_id)
+        calculate_portfolio(db, portfolio_id, for_update=True)
 
         db.commit()
 
@@ -742,9 +817,13 @@ def create_transaction(
         if isinstance(exc, HTTPException):
             raise exc
 
+        if _is_deadlock(exc):
+            _raise_transaction_conflict()
+
+        log_exception(logger, "Không thể tạo giao dịch portfolio", exc)
         raise HTTPException(
             status_code=500,
-            detail=f"Không thể tạo giao dịch: {str(exc)}"
+            detail=GENERIC_SERVER_ERROR
         )
 
     return {
@@ -761,7 +840,8 @@ def get_transactions(
     from_date: date = Query(None),
     to_date: date = Query(None),
     limit: int = Query(10, ge=1, le=500),
-    offset: int = Query(0, ge=0),
+    # Giới hạn offset để deque phân trang không phình bộ nhớ (Phase 02D).
+    offset: int = Query(0, ge=0, le=10000),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
@@ -786,23 +866,37 @@ def get_transactions(
         normalized_type = validate_transaction_type(transaction_type)
 
     # =====================================================
-    # 1. LẤY TOÀN BỘ LỊCH SỬ ĐỂ TÍNH GIÁ VỐN
+    # 1. DUYỆT LỊCH SỬ THEO DẠNG STREAM (Phase 02D)
     # =====================================================
+    # Phương pháp giá vốn bình quân là phép tính **có trạng thái** (cần toàn bộ
+    # giao dịch trước đó). Vì vậy không thể LIMIT/OFFSET thuần túy mà vẫn giữ
+    # đúng running balance. Thay vào đó:
+    # - stream từng dòng (server-side cursor trên MariaDB) ⇒ RAM không tăng theo
+    #   độ dài lịch sử;
+    # - chỉ giữ `offset + limit` dòng gần nhất trong deque có giới hạn;
+    # - tính thống kê trong cùng một lượt duyệt.
+    from collections import deque
 
-    transactions = db.execute(
+    max_items = offset + limit
+    recent_items: deque = deque(maxlen=max_items)
+
+    holdings = {}
+    filtered_count = 0
+    total_realized_profit = ZERO
+    total_fee = ZERO
+    total_tax = ZERO
+
+    stream = db.execute(
         text("""
             SELECT *
             FROM investment_transactions
             WHERE portfolio_id = :portfolio_id
             ORDER BY transaction_date ASC, id ASC
-        """),
+        """).execution_options(stream_results=True),
         {"portfolio_id": portfolio_id}
-    ).mappings().all()
+    ).mappings()
 
-    holdings = {}
-    calculated_transactions = []
-
-    for transaction in transactions:
+    for transaction in stream:
         item = dict(transaction)
 
         transaction_symbol = item["symbol"].upper()
@@ -825,15 +919,10 @@ def get_transactions(
         realized_profit = ZERO
 
         if transaction_type_value == "BUY":
-
-            # Giá vốn mua bao gồm phí và thuế
             total_cost = transaction_value + fee + tax
-
             holding["quantity"] += quantity
             holding["cost_value"] += total_cost
-
         elif transaction_type_value == "SELL":
-
             if holding["quantity"] < quantity:
                 raise HTTPException(
                     status_code=400,
@@ -844,41 +933,23 @@ def get_transactions(
                     )
                 )
 
-            # Giá vốn bình quân trước thời điểm bán
             average_cost = (
                 holding["cost_value"] / holding["quantity"]
                 if holding["quantity"] > 0
                 else ZERO
             )
-
             sold_cost = average_cost * quantity
-
-            # Tiền bán sau khi trừ phí và thuế
             net_proceeds = transaction_value - fee - tax
-
             realized_profit = net_proceeds - sold_cost
-
             holding["quantity"] -= quantity
             holding["cost_value"] -= sold_cost
-
             if holding["quantity"] == 0:
                 holding["cost_value"] = ZERO
 
-        # Lưu lời/lỗ của riêng giao dịch này
         item["realized_profit"] = to_float(realized_profit)
 
-        calculated_transactions.append(item)
-
-    # =====================================================
-    # 2. ÁP DỤNG BỘ LỌC SAU KHI ĐÃ TÍNH GIÁ VỐN
-    # =====================================================
-
-    filtered_transactions = []
-
-    for item in calculated_transactions:
+        # 2. Áp dụng bộ lọc SAU khi đã tính giá vốn của giao dịch hiện tại.
         transaction_date = item["transaction_date"]
-
-        # Chuẩn hóa về date để so sánh
         if isinstance(transaction_date, datetime):
             transaction_day = transaction_date.date()
         elif isinstance(transaction_date, date):
@@ -890,54 +961,26 @@ def get_transactions(
 
         if from_date and transaction_day < from_date:
             continue
-
         if to_date and transaction_day > to_date:
             continue
+        if normalized_symbol and item["symbol"].upper() != normalized_symbol:
+            continue
+        if normalized_type and item["transaction_type"].upper() != normalized_type:
+            continue
 
-        if normalized_symbol:
-            if item["symbol"].upper() != normalized_symbol:
-                continue
-
-        if normalized_type:
-            if item["transaction_type"].upper() != normalized_type:
-                continue
-
-        filtered_transactions.append(item)
-
-    # =====================================================
-    # 3. TÍNH THỐNG KÊ TRÊN KẾT QUẢ ĐÃ LỌC
-    # =====================================================
-
-    total_realized_profit = ZERO
-    total_fee = ZERO
-    total_tax = ZERO
-
-    for item in filtered_transactions:
-        total_realized_profit += to_decimal(
-            item["realized_profit"]
-        )
-
+        filtered_count += 1
+        total_realized_profit += to_decimal(item["realized_profit"])
         total_fee += to_decimal(item["fee"])
         total_tax += to_decimal(item["tax"])
+        recent_items.append(item)
 
-    total = len(filtered_transactions)
+    total = filtered_count
 
     # =====================================================
-    # 4. PHÂN TRANG
+    # 3. PHÂN TRANG (mới nhất trước) TỪ DEQUE GIỚI HẠN
     # =====================================================
-
-    # Sắp xếp mới nhất lên trước
-    filtered_transactions.sort(
-        key=lambda item: (
-            item["transaction_date"],
-            item["id"]
-        ),
-        reverse=True
-    )
-
-    paginated_transactions = filtered_transactions[
-        offset:offset + limit
-    ]
+    newest_first = list(recent_items)[::-1]
+    paginated_transactions = newest_first[offset:offset + limit]
 
     return {
         "success": True,
@@ -962,7 +1005,7 @@ def update_transaction(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    get_portfolio(db, portfolio_id, current_user.id)
+    lock_portfolio(db, portfolio_id, current_user.id)
 
     old = db.execute(
         text("""
@@ -1039,16 +1082,16 @@ def update_transaction(
                 "portfolio_id": portfolio_id,
                 "symbol": symbol,
                 "transaction_type": transaction_type,
-                "quantity": quantity,
-                "price": price,
-                "fee": fee,
-                "tax": tax,
+                "quantity": float(quantity),
+                "price": float(price),
+                "fee": float(fee),
+                "tax": float(tax),
                 "transaction_date": transaction_date,
                 "note": data.get("note", old["note"])
             }
         )
 
-        calculate_portfolio(db, portfolio_id)
+        calculate_portfolio(db, portfolio_id, for_update=True)
 
         db.commit()
 
@@ -1058,9 +1101,13 @@ def update_transaction(
         if isinstance(exc, HTTPException):
             raise exc
 
+        if _is_deadlock(exc):
+            _raise_transaction_conflict()
+
+        log_exception(logger, "Không thể cập nhật giao dịch portfolio", exc)
         raise HTTPException(
             status_code=500,
-            detail=f"Không thể cập nhật giao dịch: {str(exc)}"
+            detail=GENERIC_SERVER_ERROR
         )
 
     return {
@@ -1076,7 +1123,7 @@ def delete_transaction(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    get_portfolio(db, portfolio_id, current_user.id)
+    lock_portfolio(db, portfolio_id, current_user.id)
 
     transaction = db.execute(
         text("""
@@ -1111,7 +1158,7 @@ def delete_transaction(
             }
         )
 
-        calculate_portfolio(db, portfolio_id)
+        calculate_portfolio(db, portfolio_id, for_update=True)
 
         db.commit()
 
@@ -1121,9 +1168,13 @@ def delete_transaction(
         if isinstance(exc, HTTPException):
             raise exc
 
+        if _is_deadlock(exc):
+            _raise_transaction_conflict()
+
+        log_exception(logger, "Không thể xóa giao dịch portfolio", exc)
         raise HTTPException(
             status_code=500,
-            detail=f"Không thể xóa giao dịch: {str(exc)}"
+            detail=GENERIC_SERVER_ERROR
         )
 
     return {
@@ -1195,7 +1246,7 @@ def update_portfolio_fee_settings(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    get_portfolio(db, portfolio_id, current_user.id)
+    lock_portfolio(db, portfolio_id, current_user.id)
 
     old = get_fee_settings(db, portfolio_id)
 
@@ -1244,10 +1295,10 @@ def update_portfolio_fee_settings(
         """),
         {
             "portfolio_id": portfolio_id,
-            "buy_fee_rate": buy_fee_rate,
-            "sell_fee_rate": sell_fee_rate,
-            "sell_tax_rate": sell_tax_rate,
-            "custody_fee": custody_fee
+            "buy_fee_rate": float(buy_fee_rate),
+            "sell_fee_rate": float(sell_fee_rate),
+            "sell_tax_rate": float(sell_tax_rate),
+            "custody_fee": float(custody_fee)
         }
     )
 

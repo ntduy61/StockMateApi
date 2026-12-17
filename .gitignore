@@ -59,3 +59,32 @@ Thumbs.db
 *.sqlite
 *.sqlite3
 *.db
+
+# ============================================================
+# Phase 02A — Bảo vệ secret & credentials (bổ sung)
+# ============================================================
+# File .env đã từng bị commit trước Phase 02A ⇒ .gitignore chỉ có tác dụng
+# với file MỚI. Cần chủ dự án chạy thủ công:
+#   git rm --cached .env
+# (xem STOCKMATE_2_PHASE_02A/09_MANUAL_ACTIONS_REQUIRED.md)
+.env
+.env.*
+!.env.example
+
+# Khoá/secret bổ sung
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
+credentials/
+
+# ============================================================
+# Phase 02C — môi trường test (KHÔNG chứa secret thật)
+# ============================================================
+# `.env.test` bị ignore bởi `.env.*` ở trên; file MẪU được phép commit.
+!.env.test.example
+# `.env.local` cũng bị ignore; chỉ file mẫu được commit.
+!.env.local.example
+
+

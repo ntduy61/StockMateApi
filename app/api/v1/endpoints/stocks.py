@@ -1,18 +1,27 @@
 import requests
 import re
 from datetime import date, datetime, timedelta, timezone
-from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import bindparam, select, text
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from sqlalchemy import bindparam, func, select, text
 from sqlalchemy.orm import Session
 from app.db.database import get_db
 from app.models.models import (User, Stock)
 from app.schemas.schemas import StockCreate
+from app.core.config import get_settings
 from app.core.security import (require_admin)
 from html import unescape
 from urllib.parse import urljoin
+from app.core.pdf_proxy import PdfProxyError, open_pdf_stream
+from app.core.pdf_delivery import get_pdf_limiter, iter_temp_file, spool_stream
+from app.core.rate_limit import get_client_ip, get_limiter, hash_identity
+from app.core.sanitize import GENERIC_UPSTREAM_ERROR, log_exception
 from app.utils.serializers import to_dict
+from app.utils.price_units import (
+    PriceUnit,
+    add_vnd_fields,
+    thousand_vnd_to_vnd,
+)
 from fastapi.responses import StreamingResponse
-from io import BytesIO
 import logging
 import json
 router = APIRouter()
@@ -105,40 +114,52 @@ def clean_cafef_name(value):
     return value.strip()
 
 
+def _period_key(year, quarter) -> tuple[str, str]:
+    """Khoá kỳ báo cáo ổn định giữa MariaDB/SQLite (Decimal/int/str)."""
+    return (str(year), str(quarter))
+
+
 @router.get("/api/stocks")
 def get_stocks(
     exchange: str | None = None,
-    q: str | None = None,
+    q: str | None = Query(default=None, max_length=100),
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=100),
     db: Session = Depends(get_db),
 ):
-    stmt = select(Stock)
+    """Danh sách cổ phiếu có phân trang.
+
+    Phase 02C: ``total`` được COUNT **với đúng bộ lọc** của truy vấn dữ liệu
+    (``exchange`` + ``q``). Trước đây COUNT chỉ lọc ``exchange`` ⇒ total sai khi search.
+    """
+    conditions = []
 
     if exchange:
-        stmt = stmt.where(Stock.exchange == exchange.upper())
+        conditions.append(Stock.exchange == exchange.upper())
 
     if q:
         keyword = q.strip()
-        stmt = stmt.where(
-            (Stock.symbol.like(f"%{keyword}%"))
-            | (Stock.name.like(f"%{keyword}%"))
-        )
+        if keyword:
+            # Escape wildcard của LIKE để người dùng không lọc ngoài ý muốn.
+            escaped = (
+                keyword.replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+            )
+            pattern = f"%{escaped}%"
+            conditions.append(
+                Stock.symbol.like(pattern, escape="\\")
+                | Stock.name.like(pattern, escape="\\")
+            )
 
-    # total = db.scalar(
-    #     select(func.count()).select_from(stmt.subquery())
-    # ) or 0
-    total = db.execute(
-        text("""
-            SELECT COUNT(*)
-            FROM stocks
-            WHERE (:exchange IS NULL OR exchange = :exchange)
-        """),
-        {"exchange": exchange.upper() if exchange else None}
-    ).scalar() or 0
+    total = db.scalar(
+        select(func.count()).select_from(Stock).where(*conditions)
+    ) or 0
 
     items = db.scalars(
-        stmt.order_by(Stock.symbol)
+        select(Stock)
+        .where(*conditions)
+        .order_by(Stock.symbol)
         .offset((page - 1) * page_size)
         .limit(page_size)
     ).all()
@@ -321,11 +342,21 @@ def get_stock_realtime(
                     change / reference_price
                 ) * 100
 
+        def _vnd(value):
+            converted = thousand_vnd_to_vnd(value)
+            return float(converted) if converted is not None else None
+
         return {
             "symbol": symbol,
+            # Field cũ giữ nguyên đơn vị nguồn CafeF (nghìn VNĐ) cho mobile hiện tại.
+            "price_unit": PriceUnit.THOUSAND_VND.value,
             "realtime_price": current_price,
             "realtime_reference_price": reference_price,
             "realtime_change": change,
+            # Field bổ sung rõ đơn vị VNĐ — mobile không cần nhân 1000.
+            "realtime_price_vnd": _vnd(current_price),
+            "realtime_reference_price_vnd": _vnd(reference_price),
+            "realtime_change_vnd": _vnd(change),
             "realtime_change_percent": change_percent,
             "realtime_volume": data.get("KhoiLuong"),
             "realtime_time": data.get("ThoiGian"),
@@ -392,15 +423,20 @@ def get_stock_market_info(
 
         data = result.get("Data") or {}
 
-        return {
-            "symbol": symbol,
+        price_fields = {
             "reference_price": data.get("GiaThamChieu"),
             "ceiling_price": data.get("GiaTran"),
             "floor_price": data.get("GiaSan"),
             "open_price": data.get("GiaMoCua"),
             "highest_price": data.get("GiaCaoNhat"),
             "lowest_price": data.get("GiaThapNhat"),
-
+        }
+        return {
+            "symbol": symbol,
+            # Field gốc giữ nguyên (CafeF: nghìn VNĐ).
+            "price_unit": PriceUnit.THOUSAND_VND.value,
+            **price_fields,
+            **add_vnd_fields(price_fields, tuple(price_fields)),
             "foreign_buy_value": data.get("GiaTriNNMua"),
             "foreign_buy_volume": data.get("KhoiLuongNNMua"),
 
@@ -923,7 +959,7 @@ def get_stock_price_history(
             if trade_date < from_date or trade_date > today:
                 continue
 
-        price_history.append({
+        row = {
             "symbol": item.get("Symbol", symbol),
             "trade_date": trade_date.isoformat(),
 
@@ -947,7 +983,25 @@ def get_stock_price_history(
 
             "agreed_volume": item.get("AgreedVolume", 0),
             "agreed_value": item.get("AgreedValue", 0),
-        })
+        }
+        # Field gốc giữ nguyên (CafeF: nghìn VNĐ); thêm `*_vnd` cho mobile.
+        price_history.append(
+            add_vnd_fields(
+                row,
+                (
+                    "basic_price",
+                    "open_price",
+                    "high_price",
+                    "low_price",
+                    "close_price",
+                    "ceiling",
+                    "floor",
+                    "average_price",
+                    "adjust_price",
+                    "average_adjust_price",
+                ),
+            )
+        )
 
     # Sắp xếp theo ngày tăng dần
     price_history.sort(
@@ -956,6 +1010,7 @@ def get_stock_price_history(
 
     return {
         "symbol": symbol,
+        "price_unit": PriceUnit.THOUSAND_VND.value,
         "days": days,
         "from_date": (
             from_date.isoformat() if from_date else None
@@ -1003,119 +1058,114 @@ def get_stock_documents(
         }
 
     except requests.RequestException as e:
+        log_exception(logger, "Không tải được danh sách tài liệu từ nguồn", e)
         return {
             "symbol": symbol.upper(),
             "data": [],
-            "error": str(e),
+            "error": GENERIC_UPSTREAM_ERROR,
         }
+
+def _pdf_download_filename(symbol: str) -> str:
+    """Tên file an toàn cho header Content-Disposition."""
+    safe = re.sub(r"[^A-Za-z0-9._-]", "", (symbol or "").upper())[:20]
+    return f"{safe or 'document'}_report.pdf"
+
+
+def _stream_proxied_pdf(symbol: str, url: str, request: Request):
+    """Proxy tải PDF an toàn (v1 + v2 dùng chung).
+
+    - Rate limit theo IP (429 + Retry-After).
+    - Giới hạn tải đồng thời (503 khi bão hoà).
+    - Spool xuống đĩa có giới hạn ⇒ vượt kích thước trả 413 **trước** khi gửi
+      body; file tạm luôn bị xóa.
+    - Toàn bộ kiểm tra SSRF nằm trong ``app.core.pdf_proxy``.
+    """
+    settings = get_settings()
+
+    # Rate limit theo IP.
+    ip = get_client_ip(request)
+    rl = get_limiter().hit(
+        f"pdf:{hash_identity(ip)}",
+        settings.PDF_PROXY_RATE_LIMIT_PER_MINUTE,
+        60,
+    )
+    if not rl.allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="Quá nhiều yêu cầu tải tài liệu. Vui lòng thử lại sau.",
+            headers={"Retry-After": str(max(rl.retry_after, 1))},
+        )
+
+    limiter = get_pdf_limiter()
+    if not limiter.try_acquire():
+        raise HTTPException(
+            status_code=503,
+            detail="Hệ thống đang bận tải tài liệu. Vui lòng thử lại sau.",
+            headers={"Retry-After": "2"},
+        )
+
+    stream = None
+    try:
+        try:
+            stream = open_pdf_stream(url)
+            path, _size = spool_stream(
+                stream,
+                max_bytes=settings.PDF_PROXY_MAX_BYTES,
+                total_timeout=settings.PDF_PROXY_TOTAL_TIMEOUT,
+            )
+        except PdfProxyError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message)
+        except Exception as exc:  # pragma: no cover - phòng hờ
+            log_exception(logger, "Không tải được PDF", exc)
+            raise HTTPException(status_code=502, detail=GENERIC_UPSTREAM_ERROR)
+    except Exception:
+        # Lỗi trước khi bàn giao stream ⇒ giải phóng slot tải đồng thời.
+        limiter.release()
+        raise
+    finally:
+        if stream is not None:
+            stream.close()
+
+    def _iterator():
+        try:
+            yield from iter_temp_file(path)
+        finally:
+            # Stream xong / client hủy / lỗi ⇒ giải phóng slot.
+            limiter.release()
+
+    return StreamingResponse(
+        _iterator(),
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'inline; filename="{_pdf_download_filename(symbol)}"',
+            "Cache-Control": "public, max-age=3600",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
 
 @router.get("/api/stocks/{symbol}/documents/pdf")
 def get_stock_document_pdf(
+    request: Request,
     symbol: str,
-    url: str = Query(..., description="URL PDF từ CafeF"),
+    url: str = Query(
+        ...,
+        description="URL PDF từ nguồn được allowlist (mặc định CafeF)",
+    ),
 ):
+    """Proxy tải PDF (v1) — đã chống SSRF, rate limit, giới hạn đồng thời."""
+    return _stream_proxied_pdf(symbol, url, request)
 
 
-    try:
-        response = requests.get(
-            url,
-            headers={
-                "User-Agent": "Mozilla/5.0",
-                "Referer": f"{CAFEF_BASE_URL}/",
-            },
-            timeout=30,
-        )
-
-        response.raise_for_status()
-
-        content_type = response.headers.get(
-            "Content-Type",
-            "application/pdf",
-        )
-
-        if "pdf" not in content_type.lower():
-            raise HTTPException(
-                status_code=502,
-                detail="CafeF không trả về file PDF",
-            )
-
-        return StreamingResponse(
-            BytesIO(response.content),
-            media_type="application/pdf",
-            headers={
-                "Content-Disposition": f'inline; filename="{symbol.upper()}_report.pdf"',
-                "Cache-Control": "public, max-age=3600",
-            },
-        )
-
-    except requests.RequestException as e:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Không thể tải tài liệu từ CafeF: {str(e)}",
-        )
-
-
-
-
-from urllib.parse import urlparse
 @router.get("/api/stocks/{symbol}/v2/documents/pdf")
 def get_stock_v2_document_pdf(
+    request: Request,
     symbol: str,
-    url: str = Query(..., description="URL PDF tài liệu"),
+    url: str = Query(..., description="URL PDF tài liệu (nguồn allowlist)"),
 ):
-    try:
-        if not url.startswith("https://"):
-            raise HTTPException(
-                status_code=400,
-                detail="Chỉ hỗ trợ URL HTTPS",
-            )
+    """Proxy tải PDF (v2) — endpoint Mobile App `StockDocumentsTab` đang dùng."""
+    return _stream_proxied_pdf(symbol, url, request)
 
-        response = requests.get(
-            url,
-            headers={
-                "User-Agent": "Mozilla/5.0",
-                "Referer": "https://cafef.vn/",
-                "Accept": "application/pdf,*/*",
-            },
-            timeout=60,
-        )
-
-        response.raise_for_status()
-
-        content_type = response.headers.get("Content-Type", "")
-
-        if "pdf" not in content_type.lower():
-            raise HTTPException(
-                status_code=502,
-                detail=f"URL không trả về PDF (Content-Type: {content_type})",
-            )
-
-        if not response.content:
-            raise HTTPException(
-                status_code=502,
-                detail="File PDF rỗng",
-            )
-
-        return StreamingResponse(
-            BytesIO(response.content),
-            media_type="application/pdf",
-            headers={
-                "Content-Disposition": (
-                    f'inline; filename="{symbol.upper()}_report.pdf"'
-                ),
-                "Content-Length": str(len(response.content)),
-                "Cache-Control": "public, max-age=3600",
-            },
-        )
-
-    except HTTPException:
-        raise
-
-    except requests.RequestException as e:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Không thể tải tài liệu: {str(e)}",
-        )
 
 
 @router.get("/api/stocks/{symbol}/report_sumary")
@@ -1125,13 +1175,19 @@ def get_Report_Summary(
     page_size: int = Query(4, alias="pageSize", ge=1, le=100),
     report_type: str = Query("ALL", alias="reportType"),
     type_time: str = Query("QUY", alias="TypeTime"),
+    db: Session = Depends(get_db),
 ):
+    """Báo cáo tài chính tổng hợp (giữ nguyên tên endpoint ``report_sumary``).
+
+    Phase 02C:
+    - Dùng ``Depends(get_db)`` (không tự mở/đóng session ⇒ không rò kết nối).
+    - **Không** trả HTTP 200 kèm lỗi hệ thống; lỗi nội bộ ⇒ 500 với thông báo chung.
+    - Trường hợp "chưa có dữ liệu" vẫn 200 + ``data: []`` + thông điệp thân thiện
+      (Mobile App hiển thị ``error`` như thông báo nghiệp vụ).
+    """
     symbol = symbol.strip().upper()
     report_type = report_type.strip().upper()
     type_time = type_time.strip().upper()
-
-    db_generator = get_db()
-    db = next(db_generator)
 
     try:
         # ====================================================
@@ -1300,27 +1356,13 @@ def get_Report_Summary(
             "data": paginated_data,
         }
 
-    except Exception as e:
-
-        logger.exception(
-            "[%s] Lỗi lấy Report Summary từ database: %s",
-            symbol,
-            str(e),
+    except Exception as exc:  # noqa: BLE001
+        # Không trả str(exception)/SQL cho client; chỉ log loại lỗi.
+        log_exception(logger, f"[{symbol}] Lỗi lấy Report Summary", exc)
+        raise HTTPException(
+            status_code=500,
+            detail="Không thể lấy dữ liệu báo cáo tài chính",
         )
-
-        return {
-            "symbol": symbol,
-            "data": [],
-            "error": str(e),
-        }
-
-    finally:
-        db.close()
-
-        try:
-            db_generator.close()
-        except Exception:
-            pass
 
 
 
@@ -1330,10 +1372,22 @@ def get_FinancialIndicators(
     symbol: str,
     page_index: int = Query(1, alias="pageIndex", ge=1),
     page_size: int = Query(10, alias="pageSize", ge=1, le=100),
+    db: Session = Depends(get_db),
 ):
+    """Chỉ tiêu tài chính theo kỳ (Phase 02C).
+
+    - Mã không tồn tại ⇒ **404** (trước đây trả 200 rỗng, dễ gây hiểu nhầm).
+    - Lỗi hệ thống ⇒ **500** với thông báo chung (không lộ SQL/exception).
+    - Dùng ``Depends(get_db)`` để đóng session đúng cách.
+    """
     symbol = symbol.upper().strip()
 
-    db = next(get_db())
+    if not symbol:
+        raise HTTPException(status_code=404, detail="Không tìm thấy cổ phiếu")
+
+    stock_exists = db.scalar(select(Stock.id).where(Stock.symbol == symbol))
+    if stock_exists is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy cổ phiếu")
 
     try:
         # 1. Lấy danh mục chỉ tiêu
@@ -1342,8 +1396,9 @@ def get_FinancialIndicators(
                 SELECT
                     code,
                     name,
-                    metric_number AS number
-                FROM stockmate.financial_metric_definitions
+                    metric_number AS number,
+                    unit
+                FROM financial_metric_definitions
                 WHERE is_active = 1
                 ORDER BY metric_number
             """)
@@ -1355,7 +1410,7 @@ def get_FinancialIndicators(
                 SELECT COUNT(DISTINCT CONCAT(
                     fiscal_year, '-', fiscal_quarter
                 ))
-                FROM stockmate.stock_financial_metrics
+                FROM stock_financial_metrics
                 WHERE symbol = :symbol
                   AND source = 'CAFEF'
             """),
@@ -1370,7 +1425,7 @@ def get_FinancialIndicators(
                     fiscal_quarter,
                     period_type,
                     data_time
-                FROM stockmate.stock_financial_metrics
+                FROM stock_financial_metrics
                 WHERE symbol = :symbol
                   AND source = 'CAFEF'
                 ORDER BY fiscal_year DESC, fiscal_quarter DESC
@@ -1383,35 +1438,67 @@ def get_FinancialIndicators(
             },
         ).mappings().all()
 
-        # 4. Lấy dữ liệu chỉ tiêu theo từng kỳ
-        data = []
+        # 4. Lấy dữ liệu chỉ tiêu cho TẤT CẢ kỳ trong 1 query (Phase 02D).
+        #    Trước đây lặp từng kỳ ⇒ N+1 query (1 + 1 + 1 + page_size).
+        period_keys = {
+            _period_key(period["fiscal_year"], period["fiscal_quarter"])
+            for period in periods
+        }
+        metrics_by_period: dict[tuple[str, str], list] = {}
 
-        for period in periods:
+        if periods:
+            filters = []
+            metric_params: dict = {"symbol": symbol}
+            for index, period in enumerate(periods):
+                filters.append(
+                    f"(m.fiscal_year = :year_{index} "
+                    f"AND m.fiscal_quarter = :quarter_{index})"
+                )
+                metric_params[f"year_{index}"] = period["fiscal_year"]
+                metric_params[f"quarter_{index}"] = period["fiscal_quarter"]
 
-            metrics = db.execute(
-                text("""
+            metric_rows = db.execute(
+                text(
+                    """
                     SELECT
+                        m.fiscal_year,
+                        m.fiscal_quarter,
                         m.metric_value AS value,
                         d.name,
                         m.metric_code AS code,
-                        d.metric_number AS number
-                    FROM stockmate.stock_financial_metrics m
-                    LEFT JOIN stockmate.financial_metric_definitions d
+                        d.metric_number AS number,
+                        d.unit AS unit
+                    FROM stock_financial_metrics m
+                    LEFT JOIN financial_metric_definitions d
                         ON d.code = m.metric_code
                     WHERE m.symbol = :symbol
-                      AND m.fiscal_year = :year
-                      AND m.fiscal_quarter = :quarter
                       AND m.source = 'CAFEF'
+                      AND ("""
+                    + " OR ".join(filters)
+                    + """)
                     ORDER BY d.metric_number
-                """),
-                {
-                    "symbol": symbol,
-                    "year": period["fiscal_year"],
-                    "quarter": period["fiscal_quarter"],
-                },
+                    """
+                ),
+                metric_params,
             ).mappings().all()
 
-            data.append({
+            for metric in metric_rows:
+                key = _period_key(metric["fiscal_year"], metric["fiscal_quarter"])
+                if key not in period_keys:
+                    continue
+                metrics_by_period.setdefault(key, []).append(
+                    {
+                        "value": float(metric["value"])
+                        if metric["value"] is not None else None,
+                        "name": metric["name"],
+                        "code": metric["code"],
+                        "number": metric["number"],
+                        "unit": metric["unit"],
+                    }
+                )
+
+        data = [
+            {
                 "symbol": symbol,
                 "year": period["fiscal_year"],
                 "quater": period["fiscal_quarter"],
@@ -1422,29 +1509,37 @@ def get_FinancialIndicators(
                     if period["data_time"]
                     else None
                 ),
-                "data": [
-                    {
-                        "value": float(metric["value"])
-                            if metric["value"] is not None else None,
-                        "name": metric["name"],
-                        "code": metric["code"],
-                        "number": metric["number"],
-                    }
-                    for metric in metrics
-                ],
-            })
+                "data": metrics_by_period.get(
+                    _period_key(period["fiscal_year"], period["fiscal_quarter"]),
+                    [],
+                ),
+            }
+            for period in periods
+        ]
 
         # 5. Trả response tương tự CafeF
+        # ``unit_notes``: hợp đồng đơn vị tường minh cho các chỉ tiêu dễ lệch 1000×.
+        # CafeF trả EPS theo **nghìn đồng/cp** (đã kiểm chứng bằng probe ngày
+        # 2026-12-12: AAA 2025 EPS=0.97 ⇒ 970 đ/cp). Mobile dùng field này để
+        # quyết định có nhân 1000 hay không, tránh nhân hai lần.
         return {
             "isSuccess": True,
             "value": {
                 "count": count,
                 "name": symbol,
+                "unit_notes": {
+                    "EPS": "thousand_vnd",
+                    "ROE": "percent",
+                    "RA": "percent",
+                    "ROA": "percent",
+                    "PE": "ratio",
+                },
                 "templace": [
                     {
                         "name": item["name"],
                         "code": item["code"],
                         "number": item["number"],
+                        "unit": item["unit"],
                     }
                     for item in definitions
                 ],
@@ -1452,19 +1547,14 @@ def get_FinancialIndicators(
             },
         }
 
-    except Exception as e:
-        logger.exception(
-            "Lỗi lấy Financial Indicators của %s",
-            symbol,
-        )
-
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        log_exception(logger, f"Lỗi lấy Financial Indicators của {symbol}", exc)
         raise HTTPException(
             status_code=500,
             detail="Không thể lấy dữ liệu chỉ tiêu tài chính",
         )
-
-    finally:
-        db.close()
 
 @router.get("/api/stock-filters/metrics")
 def get_stock_filter_metrics(
@@ -1477,7 +1567,7 @@ def get_stock_filter_metrics(
                 name,
                 metric_number AS number,
                 unit
-            FROM stockmate.financial_metric_definitions
+            FROM financial_metric_definitions
             WHERE is_active = 1
             ORDER BY metric_number
         """)
@@ -1530,7 +1620,7 @@ def search_stocks_by_financial_metrics(
         definitions = db.execute(
             text("""
                 SELECT code, name, unit
-                FROM stockmate.financial_metric_definitions
+                FROM financial_metric_definitions
                 WHERE is_active = 1
                   AND code IN :codes
             """).bindparams(
@@ -1586,7 +1676,7 @@ def search_stocks_by_financial_metrics(
                 conditions_sql.append(f"""
                     EXISTS (
                         SELECT 1
-                        FROM stockmate.stock_financial_metrics m
+                        FROM stock_financial_metrics m
                         WHERE m.symbol = s.symbol
                           AND m.source = 'CAFEF'
                           AND m.metric_code = :code_{index}
@@ -1608,7 +1698,7 @@ def search_stocks_by_financial_metrics(
                 conditions_sql.append(f"""
                     EXISTS (
                         SELECT 1
-                        FROM stockmate.stock_financial_metrics m
+                        FROM stock_financial_metrics m
                         WHERE m.symbol = s.symbol
                           AND m.source = 'CAFEF'
                           AND m.metric_code = :code_{index}
@@ -1630,12 +1720,12 @@ def search_stocks_by_financial_metrics(
                     m.symbol,
                     m.fiscal_year,
                     MAX(m.fiscal_quarter) AS fiscal_quarter
-                FROM stockmate.stock_financial_metrics m
+                FROM stock_financial_metrics m
                 INNER JOIN (
                     SELECT
                         symbol,
                         MAX(fiscal_year) AS fiscal_year
-                    FROM stockmate.stock_financial_metrics
+                    FROM stock_financial_metrics
                     WHERE source = 'CAFEF'
                     GROUP BY symbol
                 ) y
@@ -1649,7 +1739,7 @@ def search_stocks_by_financial_metrics(
         # 4. Đếm tổng số cổ phiếu phù hợp
         count_sql = text(f"""
             SELECT COUNT(*)
-            FROM stockmate.stocks s
+            FROM stocks s
             INNER JOIN {latest_period_cte} lp
                 ON lp.symbol = s.symbol
             WHERE s.symbol IS NOT NULL
@@ -1675,7 +1765,7 @@ def search_stocks_by_financial_metrics(
                     s.symbol,
                     lp.fiscal_year,
                     lp.fiscal_quarter
-                FROM stockmate.stocks s
+                FROM stocks s
                 INNER JOIN {latest_period_cte} lp
                     ON lp.symbol = s.symbol
                 WHERE s.symbol IS NOT NULL
@@ -1704,7 +1794,7 @@ def search_stocks_by_financial_metrics(
                     m.symbol,
                     m.metric_code,
                     m.metric_value
-                FROM stockmate.stock_financial_metrics m
+                FROM stock_financial_metrics m
                 INNER JOIN {latest_period_cte} lp
                     ON lp.symbol = m.symbol
                 AND lp.fiscal_year = m.fiscal_year

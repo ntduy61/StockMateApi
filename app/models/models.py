@@ -227,3 +227,80 @@ class Watchlist(Base):
     stock = relationship("Stock")
 
 
+class UserSession(Base):
+    """Phiên đăng nhập bền vững để refresh-token rotation & thu hồi (Phase 02B).
+
+    - Refresh token **không** lưu plaintext: chỉ lưu SHA-256.
+    - ``token_family_id`` nhóm các refresh token sau nhiều lần rotate, dùng để
+      phát hiện tấn công tái sử dụng (reuse) và thu hồi cả họ token.
+    - ``previous_token_hash`` giữ hash của refresh token ngay trước đó để phát hiện
+      reuse (token cũ được trình lại).
+    """
+
+    __tablename__ = "user_sessions"
+    __table_args__ = (
+        Index("idx_user_sessions_user", "user_id"),
+        Index("idx_user_sessions_family", "token_family_id"),
+        Index("idx_user_sessions_expires", "expires_at"),
+    )
+
+    id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, autoincrement=True
+    )
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    refresh_token_hash: Mapped[str] = mapped_column(
+        String(128), unique=True, nullable=False
+    )
+    previous_token_hash: Mapped[str | None] = mapped_column(String(128))
+    token_family_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    device_name: Mapped[str | None] = mapped_column(String(255))
+    user_agent: Mapped[str | None] = mapped_column(String(255))
+    ip_address: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[object] = mapped_column(
+        DateTime, server_default=text("CURRENT_TIMESTAMP")
+    )
+    last_used_at: Mapped[object | None] = mapped_column(DateTime)
+    expires_at: Mapped[object] = mapped_column(DateTime, nullable=False)
+    revoked_at: Mapped[object | None] = mapped_column(DateTime)
+    revoked_reason: Mapped[str | None] = mapped_column(String(64))
+
+    user = relationship("User")
+
+
+class UserSessionTokenHistory(Base):
+    """Lịch sử hash refresh token đã rotate (Phase 02C).
+
+    Phase 02B chỉ so sánh ``previous_token_hash`` ⇒ chỉ phát hiện reuse 1 vòng.
+    Bảng này lưu tối đa ``REFRESH_TOKEN_HISTORY_MAX`` hash gần nhất mỗi phiên để
+    phát hiện replay token cũ hơn (A → B → C rồi dùng lại A).
+
+    - Chỉ lưu **SHA-256**, không lưu plaintext.
+    - Dọn định kỳ theo ``REFRESH_TOKEN_HISTORY_RETENTION_DAYS``.
+    """
+
+    __tablename__ = "user_session_token_history"
+    __table_args__ = (
+        Index("idx_session_history_session", "session_id"),
+    )
+
+    id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, autoincrement=True
+    )
+    session_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("user_sessions.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    token_hash: Mapped[str] = mapped_column(
+        String(128), unique=True, nullable=False
+    )
+    replaced_at: Mapped[object] = mapped_column(
+        DateTime, server_default=text("CURRENT_TIMESTAMP")
+    )
+
+    session = relationship("UserSession")
+
+
+

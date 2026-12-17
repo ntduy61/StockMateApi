@@ -187,7 +187,7 @@ def notification_settings(
                 price_notification,
                 watchlist_notification,
                 system_notification
-            FROM stockmate.notification_settings
+            FROM notification_settings
             WHERE user_id = :user_id
             LIMIT 1
         """),
@@ -232,7 +232,7 @@ def update_notification_settings(
     row = db.execute(
         text("""
             SELECT id
-            FROM stockmate.notification_settings
+            FROM notification_settings
             WHERE user_id = :user_id
             LIMIT 1
         """),
@@ -243,7 +243,7 @@ def update_notification_settings(
         # Đã có cấu hình -> cập nhật
         db.execute(
             text("""
-                UPDATE stockmate.notification_settings
+                UPDATE notification_settings
                 SET
                     news_notification = :news_notification,
                     price_notification = :price_notification,
@@ -257,7 +257,7 @@ def update_notification_settings(
         # Chưa có cấu hình -> thêm mới
         db.execute(
             text("""
-                INSERT INTO stockmate.notification_settings (
+                INSERT INTO notification_settings (
                     user_id,
                     news_notification,
                     price_notification,
@@ -310,7 +310,7 @@ def broadcast_system_notification(
         users = db.execute(
             text("""
                 SELECT DISTINCT user_id
-                FROM stockmate.notification_settings
+                FROM notification_settings
                 WHERE system_notification = 1
             """)
         ).mappings().all()
@@ -381,6 +381,7 @@ def broadcast_system_notification(
                     SELECT expo_push_token
                     FROM push_devices
                     WHERE user_id = :user_id
+                      AND is_active = 1
                       AND expo_push_token IS NOT NULL
                       AND expo_push_token != ''
                 """),

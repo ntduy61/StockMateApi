@@ -18,10 +18,12 @@ router = APIRouter()
 
 
 def alert_dict(row):
+    direction = row.get("direction") if hasattr(row, "get") else None
     return {
         "id": row["id"],
         "symbol": row["symbol"],
         "target_price": float(row["target_price"]),
+        "direction": (str(direction).upper() if direction else "DOWN"),
         "is_enabled": bool(row["is_enabled"]),
         "is_triggered": bool(row["is_triggered"]),
         "last_checked_price": (
@@ -42,7 +44,7 @@ def get_price_alerts(
 ):
     rows = db.execute(
         text("""
-            SELECT id, symbol, target_price, is_enabled,
+            SELECT id, symbol, target_price, direction, is_enabled,
                    is_triggered, last_checked_price,
                    triggered_at, created_at
             FROM price_alerts
@@ -85,23 +87,24 @@ def create_price_alert(
     result = db.execute(
         text("""
             INSERT INTO price_alerts
-                (user_id, symbol, target_price, is_enabled,
+                (user_id, symbol, target_price, direction, is_enabled,
                  is_triggered, created_at, updated_at)
             VALUES
-                (:user_id, :symbol, :target_price, 1,
-                 0, NOW(), NOW())
+                (:user_id, :symbol, :target_price, :direction, 1,
+                 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
         """),
         {
             "user_id": current_user.id,
             "symbol": symbol,
-            "target_price": data.target_price,
+            "target_price": float(data.target_price),
+            "direction": data.direction,
         },
     )
     db.commit()
 
     row = db.execute(
         text("""
-            SELECT id, symbol, target_price, is_enabled,
+            SELECT id, symbol, target_price, direction, is_enabled,
                    is_triggered, last_checked_price,
                    triggered_at, created_at
             FROM price_alerts WHERE id = :id
@@ -143,7 +146,7 @@ def update_price_alert(
 
     if "target_price" in values:
         updates.append("target_price = :target_price")
-        params["target_price"] = values["target_price"]
+        params["target_price"] = float(values["target_price"])
 
         # Cho phép cảnh báo được kích hoạt lại theo giá mục tiêu mới.
         updates.append("is_triggered = 0")
@@ -157,7 +160,16 @@ def update_price_alert(
             updates.append("is_triggered = 0")
             updates.append("triggered_at = NULL")
 
-    updates.append("updated_at = NOW()")
+    if "direction" in values and values["direction"] is not None:
+        updates.append("direction = :direction")
+        params["direction"] = values["direction"]
+
+        # Đổi hướng ⇒ cho phép cảnh báo được đánh giá lại (không dùng lại
+        # trạng thái is_triggered của hướng cũ).
+        updates.append("is_triggered = 0")
+        updates.append("triggered_at = NULL")
+
+    updates.append("updated_at = CURRENT_TIMESTAMP")
 
     db.execute(
         text(f"""
@@ -171,7 +183,7 @@ def update_price_alert(
 
     row = db.execute(
         text("""
-            SELECT id, symbol, target_price, is_enabled,
+            SELECT id, symbol, target_price, direction, is_enabled,
                    is_triggered, last_checked_price,
                    triggered_at, created_at
             FROM price_alerts

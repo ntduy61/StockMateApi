@@ -5,13 +5,12 @@ import logging
 import re
 import time
 
-import requests
-
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 from sqlalchemy import text
 
+from app.core.http_client import RetryPolicy, get_json
 from app.db.database import get_db
 
 
@@ -94,16 +93,15 @@ def fetch_stock_events(stock):
     for attempt in range(1, MAX_RETRIES + 1):
 
         try:
-            response = requests.get(
+            result = get_json(
                 API_URL,
                 params=params,
                 headers=headers,
-                timeout=REQUEST_TIMEOUT,
+                policy=RetryPolicy(
+                    max_retries=1,
+                    timeout=(5.0, float(REQUEST_TIMEOUT)),
+                ),
             )
-
-            response.raise_for_status()
-
-            result = response.json()
 
             if not isinstance(result, dict):
                 raise ValueError("Response không hợp lệ")
@@ -495,7 +493,7 @@ def sync_stock_events():
         stocks = db.execute(
             text("""
                 SELECT id, symbol
-                FROM stockmate.stocks
+                FROM stocks
                 WHERE symbol IS NOT NULL
                   AND TRIM(symbol) <> ''
                 ORDER BY id

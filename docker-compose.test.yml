@@ -1,0 +1,54 @@
+# ============================================================
+# Docker Compose — MariaDB CHỈ DÙNG CHO TEST (Phase 02C)
+# ------------------------------------------------------------
+# Mục đích: tạo môi trường MariaDB độc lập cho integration test.
+# - Chỉ bind vào localhost (127.0.0.1) — không mở ra mạng ngoài.
+# - Port riêng 3307 (không đụng MariaDB local đang dùng port 3306).
+# - Volume riêng, tên riêng — không chia sẻ với database/dự án khác.
+# - Credentials test riêng, đọc từ `.env.test` (KHÔNG commit).
+#
+# Cách dùng:
+#   copy .env.test.example .env.test   # rồi điền mật khẩu test
+#   docker compose --env-file .env.test -f docker-compose.test.yml up -d
+#   # chạy test:
+#   $env:STOCKMATE_MARIADB_TEST="1"; $env:STOCKMATE_TEST_DB_PORT="3307"; ...
+#   docker compose --env-file .env.test -f docker-compose.test.yml down -v
+#
+# LƯU Ý: Phase 02C không chạy compose này (Docker engine không hoạt động trên máy
+# hiện tại) — MariaDB local được dùng thay thế. File này để tái lập/CI.
+# ============================================================
+
+services:
+  mariadb-test:
+    image: mariadb:10.11
+    container_name: stockmate-mariadb-test
+    restart: "no"
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --max-connections=50
+      # Giới hạn tài nguyên thấp cho máy dev/CI nhỏ
+      - --innodb-buffer-pool-size=128M
+    environment:
+      MARIADB_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD:?cần đặt trong .env.test}
+      MARIADB_DATABASE: ${MARIADB_DATABASE:-stockmate_test}
+      MARIADB_USER: ${MARIADB_USER:-stockmate_test_user}
+      MARIADB_PASSWORD: ${MARIADB_PASSWORD:?cần đặt trong .env.test}
+    ports:
+      # CHỈ localhost, port riêng (không phải 3306)
+      - "127.0.0.1:${MARIADB_TEST_PORT:-3307}:3306"
+    volumes:
+      - stockmate_test_db_data:/var/lib/mysql
+    healthcheck:
+      test:
+        - CMD
+        - healthcheck.sh
+        - --connect
+        - --innodb_initialized
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+volumes:
+  stockmate_test_db_data:
+    name: stockmate_test_db_data

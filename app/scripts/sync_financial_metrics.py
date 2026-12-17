@@ -7,10 +7,10 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
-import requests
 import hashlib
 from sqlalchemy import text
 
+from app.core.http_client import RetryPolicy, get_json
 from app.db.database import get_db
 
 
@@ -148,10 +148,9 @@ def fetch_financial_metrics(stock):
     for attempt in range(1, MAX_RETRIES + 1):
 
         try:
-            response = requests.get(
+            response_data = get_json(
                 API_URL,
                 params=params,
-                timeout=REQUEST_TIMEOUT,
                 headers={
                     "User-Agent": (
                         "Mozilla/5.0 "
@@ -159,11 +158,11 @@ def fetch_financial_metrics(stock):
                     ),
                     "Accept": "application/json",
                 },
+                policy=RetryPolicy(
+                    max_retries=1,
+                    timeout=(5.0, float(REQUEST_TIMEOUT)),
+                ),
             )
-
-            response.raise_for_status()
-
-            response_data = response.json()
 
             if not isinstance(response_data, dict):
                 raise ValueError("API trả về dữ liệu không hợp lệ")
@@ -656,7 +655,7 @@ def sync_financial_metrics():
         stocks = db.execute(
             text("""
                 SELECT id, symbol
-                FROM stockmate.stocks
+                FROM stocks
                 WHERE symbol IS NOT NULL
                   AND TRIM(symbol) <> ''
                 ORDER BY id
@@ -892,10 +891,9 @@ def fetch_report_summary(stock):
             for attempt in range(1, MAX_RETRIES + 1):
 
                 try:
-                    response = requests.get(
+                    response_data = get_json(
                         REPORT_SUMMARY_API_URL,
                         params=params,
-                        timeout=REQUEST_TIMEOUT,
                         headers={
                             "User-Agent": (
                                 "Mozilla/5.0 "
@@ -903,11 +901,11 @@ def fetch_report_summary(stock):
                             ),
                             "Accept": "application/json",
                         },
+                        policy=RetryPolicy(
+                            max_retries=1,
+                            timeout=(5.0, float(REQUEST_TIMEOUT)),
+                        ),
                     )
-
-                    response.raise_for_status()
-
-                    response_data = response.json()
 
                     if not isinstance(response_data, dict):
                         raise ValueError("Response không hợp lệ")
@@ -1535,7 +1533,7 @@ def sync_financial_report_summary():
         stocks = db.execute(
             text("""
                 SELECT id, symbol
-                FROM stockmate.stocks
+                FROM stocks
                 WHERE symbol IS NOT NULL
                   AND TRIM(symbol) <> ''
                 ORDER BY id

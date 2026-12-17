@@ -9,3 +9,13 @@ python-multipart
 email-validator
 pandas
 vnstock
+pydantic-settings==2.16.4
+alembic
+# Phase 06-03 (WEB00): bổ sung 2 thư viện đang được import trực tiếp trong source
+# nhưng trước đây thiếu trong requirements.txt.
+# - requests: app/core/http_client.py, endpoints/stocks.py, endpoints/market.py,
+#   scripts/check_price_alerts_watchlist.py
+# - beautifulsoup4: scripts/sync_news.py, scripts/sync_news_watchlist.py
+# Ghim đúng version đang chạy ổn định trong venv local (không nâng cấp hàng loạt).
+requests==2.34.2
+beautifulsoup4==4.15.0
