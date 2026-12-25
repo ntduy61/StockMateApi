@@ -2,7 +2,6 @@
 # app/tasks/sync_news.py
 
 import argparse
-import hashlib
 import logging
 import re
 import time
@@ -10,20 +9,31 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from urllib.parse import (
-    urljoin,
-    urlsplit,
-    urlunsplit,
-    parse_qsl,
-    urlencode,
-)
+from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
 
 from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
+from app.core.config import get_settings
 from app.core.http_client import HttpError, get_json as http_get_json, get_text
 from app.db.database import get_db
-from app.scripts.check_news_notifications import send_news_notification
+# ADMIN04 / TASK 05: tách lớp lưu trữ + thông báo khỏi bước thu thập (CafeF).
+# ADMIN05A / TASK 03: ghi tin + xếp hàng thông báo bền vững **cùng transaction**
+# theo từng tin (rollback cô lập); hàng đợi được worker xử lý sau khi commit.
+from app.services.news_ingest import (
+    dedupe_collected_items,
+    ingest_news_item,
+    load_news_index,
+    make_url_hash,
+    missing_categories as _missing_categories,
+    normalize_url,
+    notify_new_news,
+    resolve_category_map,
+    save_news_item,
+    table_exists,
+)
+from app.services.news_notify_queue import process_news_notify_queue
 
 
 logging.basicConfig(
@@ -114,36 +124,9 @@ CATEGORY_RULES = [
 ]
 
 
-def normalize_url(url: str) -> str:
-    """Chuẩn hóa URL, loại bỏ tham số tracking."""
-    absolute = urljoin(CAFEF_BASE_URL, url.strip())
-    parts = urlsplit(absolute)
-
-    query = [
-        (key, value)
-        for key, value in parse_qsl(
-            parts.query,
-            keep_blank_values=True,
-        )
-        if not key.lower().startswith("utm_")
-    ]
-
-    return urlunsplit(
-        (
-            parts.scheme,
-            parts.netloc,
-            parts.path,
-            urlencode(query),
-            "",
-        )
-    )
-
-
-def make_url_hash(url: str) -> str:
-    return hashlib.sha256(
-        url.encode("utf-8")
-    ).hexdigest()
-
+# ADMIN04 / TASK 05: ``normalize_url`` + ``make_url_hash`` đã chuyển sang
+# ``app.services.news_ingest`` (lớp lưu trữ dùng chung, collector ADMIN05 cũng
+# dùng lại). ``CAFEF_BASE_URL`` = mặc định của hàm đó nên hành vi không đổi.
 
 def parse_cafef_date(value):
     """
@@ -649,32 +632,20 @@ def sync_news(
                 + ", ".join(sorted(missing_columns))
             )
 
-        categories = db.execute(
-            text("""
-                SELECT id, slug
-                FROM news_categories
-                WHERE is_active = 1
-            """)
-        ).mappings().all()
-
-        category_map = {
-            row["slug"]: row["id"]
-            for row in categories
-        }
+        # ADMIN04 / TASK 05: lớp lưu trữ dùng chung (``app.services.news_ingest``).
+        category_map = resolve_category_map(db)
 
        
 
         # Kiểm tra các danh mục cần thiết đã tồn tại trong DB chưa
-        missing_categories = [
-            slug
-            for slug in CAFEF_NEWS_TYPES.values()
-            if slug not in category_map
-        ]
+        missing_category_slugs = _missing_categories(
+            category_map, CAFEF_NEWS_TYPES.values()
+        )
 
-        if missing_categories:
+        if missing_category_slugs:
             raise RuntimeError(
                 "Chưa có các danh mục trong news_categories: "
-                + ", ".join(missing_categories)
+                + ", ".join(missing_category_slugs)
             )
 
         stocks = db.execute(
@@ -719,6 +690,10 @@ def sync_news(
             }
 
             for future in as_completed(futures):
+                # ADMIN05C: checkpoint hợp tác (hủy/timeout/lease) khi chạy trong job engine.
+                from app.services import sync_control
+
+                sync_control.tick()
                 symbol = futures[future]
 
                 try:
@@ -738,32 +713,8 @@ def sync_news(
                     )
 
         # Một URL có thể xuất hiện trong nhiều mã.
-        # Gộp lại để không tạo bài trùng.
-        deduplicated = {}
-
-        for item in all_news:
-            key = item["source_url_hash"]
-            existing = deduplicated.get(key)
-
-            if existing:
-                symbols_found = set(
-                    existing["stock_symbol"].split(",")
-                )
-                symbols_found.add(item["stock_symbol"])
-
-                existing["stock_symbol"] = ",".join(
-                    sorted(symbols_found)
-                )
-
-                if (
-                    not existing.get("summary")
-                    and item.get("summary")
-                ):
-                    existing["summary"] = item["summary"]
-            else:
-                deduplicated[key] = item.copy()
-
-        all_news = list(deduplicated.values())
+        # Gộp lại để không tạo bài trùng (hàm thuần trong lớp lưu trữ).
+        all_news = dedupe_collected_items(all_news)
 
         logging.info(
             "Tổng bài sau khi loại trùng URL: %s",
@@ -771,104 +722,24 @@ def sync_news(
         )
 
         
-        insert_sql = text("""
-                INSERT INTO news (
-                    category_id,
-                    stock_symbol,
-                    title,
-                    summary,
-                    content,
-                    source,
-                    source_url,
-                    source_name,
-                    published_at,
-                    thumbnail_url,
-                    content_type
-                )
-                VALUES (
-                    :category_id,
-                    :stock_symbol,
-                    :title,
-                    :summary,
-                    :content,
-                    :source,
-                    :source_url,
-                    :source_name,
-                    :published_at,
-                    :thumbnail_url,
-                    :content_type
-                )
-                ON DUPLICATE KEY UPDATE
-                    stock_symbol = VALUES(stock_symbol),
-                    title = VALUES(title),
-                    summary = COALESCE(
-                        VALUES(summary), summary
-                    ),
-                    content = COALESCE(
-                        VALUES(content), content
-                    ),
-                    source_name = COALESCE(
-                        VALUES(source_name), source_name
-                    ),
-                    published_at = COALESCE(
-                        VALUES(published_at), published_at
-                    ),
-                    thumbnail_url = COALESCE(
-                        VALUES(thumbnail_url), thumbnail_url
-                    ),
-                    category_id = COALESCE(
-                        VALUES(category_id), category_id
-                    )
-            """)
-        
+        # Lấy chỉ số bài hiện tại (theo URL đã chuẩn hoá) để biết tin mới và chỉ
+        # tải chi tiết cho bài mới / bài chưa có nội dung / chưa có tệp đính kèm.
+        # Việc ghi dữ liệu (upsert news + attachments) nằm ở lớp lưu trữ
+        # ``app.services.news_ingest.save_news_item`` (ADMIN04 / TASK 05).
+        existing_by_url = load_news_index(
+            db, source="CafeF", has_attachments=has_attachments
+        )
 
-        attachment_insert_sql = text("""
-            INSERT INTO news_attachments (
-                news_id,
-                file_name,
-                file_url,
-                file_type
-            )
-            VALUES (
-                :news_id,
-                :file_name,
-                :file_url,
-                :file_type
-            )
-        """)
-
-        # Lấy danh sách bài hiện tại để chỉ tải
-        # chi tiết bài mới hoặc bài chưa có nội dung.
-        existing_rows = db.execute(
-            text("""
-                SELECT
-                    n.id,
-                    n.source_url,
-                    n.content,
-                    CASE
-                        WHEN :has_attachments = 1 THEN (
-                            SELECT COUNT(*)
-                            FROM news_attachments na
-                            WHERE na.news_id = n.id
-                        )
-                        ELSE 0
-                    END AS attachment_count
-                FROM news n
-                WHERE n.source = 'CafeF'
-            """),
-            {
-                "has_attachments": 1 if has_attachments else 0
-            },
-        ).mappings().all()
-
-        existing_by_url = {
-            normalize_url(row["source_url"]): row
-            for row in existing_rows
-        }
-
+        # ADMIN05A: bảng hàng đợi thông báo bền vững (chỉ có sau migration 0005).
+        # Chưa có bảng ⇒ giữ hành vi cũ (notify sau commit toàn bộ) để cron
+        # production không hỏng trước khi chạy migration.
+        has_notify_queue = table_exists(db, "news_notify_queue")
+        notify_settings = get_settings()
         inserted_or_updated = 0
         detail_success = 0
         errors = 0
+        created_count = 0
+        notify_enqueued = 0
         new_news_ids = []
         for index, item in enumerate(all_news, start=1):
             try:
@@ -929,81 +800,70 @@ def sync_news(
                         f"cho NewsType={news_type}"
                     )
 
-                params = {
-                    **item,
-                    "category_id": category_id,
-                    "content": detail.get("content"),
-                    "source_name": detail.get("source_name"),
-                }
-
-                db.execute(insert_sql, params)
-                db.flush()
-
-                # Tìm ID bài viết sau INSERT/UPDATE.
-                if has_hash:
-                    saved = db.execute(
-                        text("""
-                            SELECT id
-                            FROM news
-                            WHERE source_url_hash = :url_hash
-                        """),
-                        {
-                            "url_hash": item["source_url_hash"]
-                        },
-                    ).first()
+                if has_notify_queue:
+                    # ADMIN05A: 1 tin = 1 transaction (news + attachments + hàng đợi
+                    # thông báo bền vững). Tin đã tồn tại ⇒ chỉ cập nhật, không xếp
+                    # hàng; tin mới & đủ mới ⇒ xếp hàng trong cùng transaction.
+                    # Thử lại khi InnoDB deadlock (cron API + collector cùng gửi
+                    # 1 URL) — thao tác idempotent theo source_url_hash.
+                    for attempt in range(1, 4):
+                        try:
+                            outcome = ingest_news_item(
+                                db,
+                                item=item,
+                                category_id=category_id,
+                                content=detail.get("content"),
+                                source_name=detail.get("source_name"),
+                                attachments=detail.get("attachments") or [],
+                                has_hash=has_hash,
+                                has_attachments=has_attachments,
+                                detail_fetched=detail_fetched,
+                                has_notify_queue=True,
+                                enqueue_notify=True,
+                                max_notify_age_hours=(
+                                    notify_settings.NEWS_NOTIFICATION_MAX_AGE_HOURS
+                                ),
+                            )
+                            db.commit()
+                            break
+                        except OperationalError as exc:
+                            db.rollback()
+                            message = str(getattr(exc, "orig", exc)).lower()
+                            retryable = any(
+                                token in message
+                                for token in ("deadlock", "lock wait timeout", "1213", "1205")
+                            )
+                            if retryable and attempt < 3:
+                                time.sleep(0.05 * attempt)
+                                continue
+                            raise
+                    saved_id = outcome.get("news_id")
+                    # Chỉ ghi nhận tin mới SAU khi transaction thành công.
+                    if saved_id and outcome.get("created"):
+                        created_count += 1
+                        new_news_ids.append(int(saved_id))
+                    if outcome.get("notify_enqueued"):
+                        notify_enqueued += 1
                 else:
-                    saved = db.execute(
-                        text("""
-                            SELECT id
-                            FROM news
-                            WHERE source_url = :source_url
-                            LIMIT 1
-                        """),
-                        {"source_url": source_url},
-                    ).first()
-
-
-                # Chỉ lưu ID bài mới vào danh sách chờ gửi.
-                if saved and is_new_news:
-                    new_news_ids.append(saved.id)
-
-                if saved and has_attachments and detail_fetched:
-                    attachments = detail.get("attachments") or []
-
-                    # Chỉ bổ sung khi thực sự tìm thấy file mới.
-                    # Không xóa file cũ nếu CafeF trả về danh sách rỗng.
-                    if attachments:
-                        db.execute(
-                            text("""
-                                DELETE FROM news_attachments
-                                WHERE news_id = :news_id
-                            """),
-                            {"news_id": saved.id},
-                        )
-
-                        db.execute(
-                            attachment_insert_sql,
-                            [
-                                {
-                                    "news_id": saved.id,
-                                    **attachment,
-                                }
-                                for attachment in attachments
-                            ],
-                        )
-
-                        logging.info(
-                            "Đã cập nhật tệp đính kèm | news_id=%s | files=%s",
-                            saved.id,
-                            len(attachments),
-                        )
+                    saved_id = save_news_item(
+                        db,
+                        item=item,
+                        category_id=category_id,
+                        content=detail.get("content"),
+                        source_name=detail.get("source_name"),
+                        attachments=detail.get("attachments") or [],
+                        has_hash=has_hash,
+                        has_attachments=has_attachments,
+                        detail_fetched=detail_fetched,
+                    )
+                    db.commit()
+                    if saved_id and is_new_news:
+                        new_news_ids.append(int(saved_id))
+                        created_count += 1
 
                 inserted_or_updated += 1
 
-                # Commit định kỳ để hạn chế transaction dài.
                 if index % 50 == 0:
-                    db.commit()
-
                     logging.info(
                         "Tiến độ %s/%s | xử lý=%s | "
                         "chi tiết tải được=%s",
@@ -1014,32 +874,49 @@ def sync_news(
                     )
 
             except Exception:
+                # Rollback chỉ tin đang xử lý (1 tin = 1 transaction) — không
+                # làm mất dữ liệu của các tin khác đã commit.
                 db.rollback()
                 errors += 1
 
                 logging.exception(
-                    "Lỗi lưu tin: %s",
+                    "Lỗi lưu tin (rollback riêng tin này): %s",
                     item.get("source_url"),
                 )
-
-        # Commit toàn bộ tin tức trước.
-        db.commit()
 
         logging.info(
             "Đã commit dữ liệu news vào MariaDB"
         )
 
-        # Chỉ gửi thông báo cho bài mới.
-        for news_id in new_news_ids:
-
+        if has_notify_queue:
+            # Worker xử lý hàng đợi (idempotent theo news_id + user_id). Chỉ xếp
+            # hàng cho tin mới; tin cũ bị bỏ qua ở bước kiểm tra tuổi tin.
             try:
-                send_news_notification(news_id)
-
-            except Exception:
-                logging.exception(
-                    "Lỗi gửi thông báo news_id=%s",
-                    news_id,
+                queue_result = process_news_notify_queue(
+                    limit=max(1, min(len(new_news_ids) + 10, 200))
                 )
+            except Exception:
+                logging.exception("Lỗi xử lý hàng đợi thông báo tin tức")
+                queue_result = {}
+            logging.info(
+                "Hàng đợi thông báo | đã xếp=%s | xử lý=%s | xong=%s | "
+                "bỏ qua=%s | retry=%s | lỗi=%s",
+                notify_enqueued,
+                queue_result.get("checked", 0),
+                queue_result.get("done", 0),
+                queue_result.get("skipped", 0),
+                queue_result.get("retried", 0),
+                queue_result.get("failed", 0),
+            )
+        else:
+            # Fallback khi chưa có bảng hàng đợi (trước migration 0005).
+            notify_result = notify_new_news(new_news_ids)
+            logging.info(
+                "Thông báo tin mới | cần gửi=%s | đã gửi=%s | lỗi=%s",
+                notify_result["total"],
+                notify_result["notified"],
+                notify_result["failed"],
+            )
 
         logging.info(
             "Hoàn tất đồng bộ CafeF | mã=%s | "

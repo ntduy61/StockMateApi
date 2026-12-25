@@ -21,6 +21,26 @@ SCHEMA_FILE = Path(__file__).with_name("schema.sql")
 
 #: Thứ tự truncate (tắt FK checks nên chỉ cần đủ danh sách).
 ALL_TABLES = (
+    "admin_audit_logs",
+    # ADMIN05B (Data Sync Management) — job engine, lịch, nguồn, worker, chất lượng.
+    "sync_job_logs",
+    "sync_job_items",
+    "sync_jobs",
+    "sync_schedules",
+    "data_source_priorities",
+    "data_source_capabilities",
+    "data_sources",
+    "sync_workers",
+    "data_quality_issues",
+    # ADMIN05C — khóa scheduler/worker dùng chung.
+    "sync_control_locks",
+    # ADMIN05A — bảng collector + hàng đợi thông báo bền vững.
+    "collector_heartbeats",
+    "collector_sync_results",
+    "collector_jobs",
+    "collector_request_nonces",
+    "collector_credentials",
+    "news_notify_queue",
     "user_session_token_history",
     "user_sessions",
     "stock_event_details",

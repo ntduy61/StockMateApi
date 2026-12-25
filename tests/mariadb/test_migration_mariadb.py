@@ -159,11 +159,147 @@ def test_upgrade_head_creates_schema(maria_config, migration_db):
     }
     assert "idx_session_history_session" in history_indexes
 
+    # ADMIN02 — migration 0004: bảng nhật ký quản trị (tương thích MariaDB 10.1.48).
+    assert inspector.has_table("admin_audit_logs")
+    audit_columns = {c["name"] for c in inspector.get_columns("admin_audit_logs")}
+    assert {
+        "id",
+        "admin_user_id",
+        "admin_username",
+        "action",
+        "target_user_id",
+        "target_username",
+        "details",
+        "ip_address",
+        "created_at",
+    } <= audit_columns
+    audit_indexes = {index["name"] for index in inspector.get_indexes("admin_audit_logs")}
+    assert {
+        "idx_admin_audit_created",
+        "idx_admin_audit_admin",
+        "idx_admin_audit_target",
+        "idx_admin_audit_action",
+    } <= audit_indexes
+
+    # ADMIN05A — migration 0005: bảng collector + hàng đợi thông báo bền vững.
+    for table in (
+        "collector_credentials",
+        "collector_request_nonces",
+        "collector_jobs",
+        "collector_sync_results",
+        "collector_heartbeats",
+        "news_notify_queue",
+    ):
+        assert inspector.has_table(table), table
+    notify_indexes = {
+        index["name"] for index in inspector.get_indexes("news_notify_queue")
+    }
+    assert "idx_news_notify_queue_status" in notify_indexes
+    assert any(
+        index.get("unique") or index.get("name") == "uq_news_notify_queue_news"
+        for index in inspector.get_indexes("news_notify_queue")
+    ) or any(
+        constraint.get("name") == "uq_news_notify_queue_news"
+        for constraint in inspector.get_unique_constraints("news_notify_queue")
+    )
+    job_indexes = {index["name"] for index in inspector.get_indexes("collector_jobs")}
+    assert {"idx_collector_jobs_status", "idx_collector_jobs_lease"} <= job_indexes
+
+    # ADMIN05B — migration 0006: lease token/tiến độ + tài nguyên + lịch tác vụ.
+    assert inspector.has_table("collector_task_schedules")
+    job_columns = {c["name"] for c in inspector.get_columns("collector_jobs")}
+    assert {
+        "lease_token",
+        "cancel_requested",
+        "priority",
+        "progress_current",
+        "progress_total",
+        "progress_message",
+        "progress_updated_at",
+    } <= job_columns
+    heartbeat_columns = {
+        c["name"] for c in inspector.get_columns("collector_heartbeats")
+    }
+    assert {
+        "queue_dead",
+        "cpu_percent",
+        "memory_percent",
+        "mem_used_bytes",
+        "mem_total_bytes",
+        "disk_percent",
+        "disk_free_bytes",
+        "disk_total_bytes",
+        "load_avg_1m",
+    } <= heartbeat_columns
+    job_indexes = {index["name"] for index in inspector.get_indexes("collector_jobs")}
+    assert {
+        "idx_collector_jobs_priority",
+        "idx_collector_jobs_finished",
+    } <= job_indexes
+
+    # ADMIN05B (Data Sync Management) — migration 0007: job engine + lịch + nguồn + worker + chất lượng.
+    for table in (
+        "sync_jobs",
+        "sync_job_items",
+        "sync_job_logs",
+        "sync_schedules",
+        "data_sources",
+        "data_source_capabilities",
+        "data_source_priorities",
+        "sync_workers",
+        "data_quality_issues",
+    ):
+        assert inspector.has_table(table), table
+    sync_job_indexes = {index["name"] for index in inspector.get_indexes("sync_jobs")}
+    assert {
+        "idx_sync_jobs_status_priority",
+        "idx_sync_jobs_type_created",
+        "idx_sync_jobs_status_heartbeat",
+        "idx_sync_jobs_schedule",
+    } <= sync_job_indexes
+    sync_job_columns = {c["name"] for c in inspector.get_columns("sync_jobs")}
+    assert {
+        "active_dedupe_key",
+        "lease_token",
+        "heartbeat_at",
+        "progress_percent",
+        "records_updated",
+        "cancel_requested",
+    } <= sync_job_columns
+    assert {
+        "idx_sync_job_items_job_status",
+        "idx_sync_job_items_symbol",
+    } <= {index["name"] for index in inspector.get_indexes("sync_job_items")}
+    assert "idx_sync_schedules_due" in {
+        index["name"] for index in inspector.get_indexes("sync_schedules")
+    }
+    assert "idx_data_sources_status" in {
+        index["name"] for index in inspector.get_indexes("data_sources")
+    }
+    assert {
+        "idx_dq_issues_status_severity",
+        "idx_dq_issues_check",
+        "idx_dq_issues_symbol",
+    } <= {index["name"] for index in inspector.get_indexes("data_quality_issues")}
+
     with engine.connect() as conn:
         revision = conn.exec_driver_sql(
             "SELECT version_num FROM alembic_version"
         ).scalar()
-    assert revision == "0003_alert_direction_push"
+    assert revision == "0008_unified_sync_control"
+
+    # ADMIN05C — migration 0008: khóa scheduler dùng chung + cột tiến độ/tài nguyên.
+    inspector = inspect(engine)
+    assert inspector.has_table("sync_control_locks")
+    assert {index["name"] for index in inspector.get_indexes("sync_control_locks")} >= {
+        "idx_sync_control_locks_expires"
+    }
+    job_columns = {column["name"] for column in inspector.get_columns("sync_jobs")}
+    assert {"progress_message", "checkpoint"} <= job_columns
+    item_columns = {column["name"] for column in inspector.get_columns("sync_job_items")}
+    assert "last_heartbeat_at" in item_columns
+    worker_columns = {column["name"] for column in inspector.get_columns("sync_workers")}
+    assert {"transport", "platform", "cpu_percent", "outbox_pending"} <= worker_columns
 
 
 def test_downgrade_and_upgrade_again_preserve_account_data(maria_config, migration_db):
@@ -184,21 +320,49 @@ def test_downgrade_and_upgrade_again_preserve_account_data(maria_config, migrati
             (session_id,),
         )
 
-    # downgrade về 0001: 0003 là no-op (không có bảng nghiệp vụ) + drop history.
+    # downgrade về 0001: 0004 drop bảng nhật ký quản trị; 0003 là no-op + drop history.
     result = _alembic(
         name, maria_config, "downgrade", "0001_user_sessions"
     )
     assert result.returncode == 0, result.stderr
     inspector = inspect(engine)
     assert not inspector.has_table("user_session_token_history")
+    assert not inspector.has_table("admin_audit_logs")
+    # ADMIN05B (Data Sync Management): 0007 downgrade drop đúng các bảng job engine.
+    for table in (
+        "sync_jobs",
+        "sync_job_items",
+        "sync_job_logs",
+        "sync_schedules",
+        "data_sources",
+        "data_source_capabilities",
+        "data_source_priorities",
+        "sync_workers",
+        "data_quality_issues",
+    ):
+        assert not inspector.has_table(table), table
+    # ADMIN05C: 0008 downgrade bỏ bảng khóa scheduler dùng chung.
+    assert not inspector.has_table("sync_control_locks")
+    # ADMIN05A: 0005 downgrade drop đúng các bảng collector/hàng đợi.
+    assert not inspector.has_table("collector_task_schedules")
+    for table in (
+        "collector_credentials",
+        "collector_request_nonces",
+        "collector_jobs",
+        "collector_sync_results",
+        "collector_heartbeats",
+        "news_notify_queue",
+    ):
+        assert not inspector.has_table(table), table
     assert inspector.has_table("user_sessions")
     with engine.connect() as conn:
         assert conn.exec_driver_sql("SELECT COUNT(*) FROM user_sessions").scalar() == 1
         assert conn.exec_driver_sql("SELECT COUNT(*) FROM users").scalar() == 1
 
-    # upgrade lại: bảng lịch sử được tạo lại, dữ liệu cũ còn nguyên
+    # upgrade lại: bảng lịch sử + nhật ký được tạo lại, dữ liệu cũ còn nguyên
     assert _alembic(name, maria_config, "upgrade", "head").returncode == 0
     assert inspect(engine).has_table("user_session_token_history")
+    assert inspect(engine).has_table("admin_audit_logs")
 
 
 def test_downgrade_then_drop_sessions_does_not_touch_users(maria_config, migration_db):

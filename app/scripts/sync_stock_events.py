@@ -549,6 +549,11 @@ def sync_stock_events():
 
             for future in as_completed(futures):
 
+                # ADMIN05C: checkpoint hợp tác (hủy/timeout/lease) khi chạy trong job engine.
+                from app.services import sync_control
+
+                sync_control.tick()
+
                 stock = futures[future]
 
                 try:

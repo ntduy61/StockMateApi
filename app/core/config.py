@@ -56,19 +56,25 @@ DEFAULT_PDF_PROXY_ALLOWED_HOSTS = (
 #: Phase 06 (WEB00): bổ sung domain chính thức của Website StockMate 2.0
 #: (stockmate.io.vn). Giữ nguyên các origin cũ (duyverse.com) vì chưa xác nhận
 #: có ứng dụng nào ngừng sử dụng; KHÔNG dùng wildcard cho request có credentials.
+#: ADMIN01: bổ sung trang quản trị (admin.stockmate.io.vn) và cổng dev riêng
+#: (5174) để chạy song song với Website (5173) mà không ảnh hưởng Web/Android.
 _DEV_CORS_ORIGINS = (
     "http://localhost:5173",
     "http://127.0.0.1:5173",
+    "http://localhost:5174",
+    "http://127.0.0.1:5174",
     "https://duyverse.com",
     "https://www.duyverse.com",
     "https://stockmate.io.vn",
     "https://www.stockmate.io.vn",
+    "https://admin.stockmate.io.vn",
 )
 _PROD_CORS_ORIGINS = (
     "https://duyverse.com",
     "https://www.duyverse.com",
     "https://stockmate.io.vn",
     "https://www.stockmate.io.vn",
+    "https://admin.stockmate.io.vn",
 )
 
 
@@ -170,6 +176,51 @@ class Settings(BaseSettings):
     #: Danh sách origin cách nhau bởi dấu phẩy. Để trống ⇒ dùng default theo APP_ENV.
     CORS_ORIGINS: str = ""
 
+    # ------------------------------------ Web HttpOnly refresh cookie (WEB10)
+    #: Bật cơ chế refresh token trong cookie HttpOnly cho **Website** (TASK 03 —
+    #: WEB10). `None` ⇒ tự bật ở môi trường không phải production; production
+    #: phải bật tường minh (`WEB_AUTH_COOKIE_ENABLED=true`) sau khi đã có HTTPS.
+    #: Android KHÔNG gửi header `X-SM-Auth-Mode: cookie` nên không bị ảnh hưởng.
+    WEB_AUTH_COOKIE_ENABLED: bool | None = None
+    #: Tên cookie chứa refresh token (HttpOnly) — chỉ gửi lên `/api/auth`.
+    WEB_AUTH_COOKIE_NAME: str = "sm_refresh"
+    #: Tên cookie CSRF (không HttpOnly — JS cần đọc để gửi header double-submit).
+    WEB_CSRF_COOKIE_NAME: str = "sm_csrf"
+    #: Header CSRF mà Website gửi kèm request dùng cookie.
+    WEB_CSRF_HEADER_NAME: str = "X-CSRF-Token"
+    #: `SameSite` của cookie: ``lax`` (khuyến nghị) hoặc ``strict``.
+    WEB_AUTH_COOKIE_SAMESITE: str = "lax"
+    #: `Secure` của cookie. `None` ⇒ bật khi APP_ENV=production HOẶC request HTTPS.
+    WEB_AUTH_COOKIE_SECURE: bool | None = None
+    #: `Domain` của cookie. Rỗng ⇒ host-only (an toàn nhất, hợp cho dev cùng host).
+    #: Khi Website và API ở **hai subdomain** (vd web.stockmate.io.vn +
+    #: api.stockmate.io.vn) cần đặt ``.stockmate.io.vn`` để JS của Website đọc
+    #: được cookie CSRF (double-submit) — cookie refresh vẫn HttpOnly.
+    WEB_AUTH_COOKIE_DOMAIN: str = ""
+
+    # ------------------------------------ Admin HttpOnly refresh cookie (ADMIN02)
+    #: Bật cookie HttpOnly **riêng cho trang quản trị** (`/api/auth/admin/*`).
+    #: `None` ⇒ BẬT ở mọi môi trường (kể cả production) vì đây là cơ chế an toàn
+    #: hơn: refresh token quản trị **không bao giờ** nằm trong JavaScript storage.
+    #: Tách hoàn toàn khỏi cookie `sm_refresh`/`sm_csrf` của Website.
+    ADMIN_AUTH_COOKIE_ENABLED: bool | None = None
+    #: Tên cookie refresh token quản trị (HttpOnly) — chỉ gửi lên `/api/auth/admin`.
+    ADMIN_AUTH_COOKIE_NAME: str = "sm_admin_refresh"
+    #: Tên cookie CSRF quản trị (không HttpOnly — JS đọc để gửi header riêng).
+    ADMIN_CSRF_COOKIE_NAME: str = "sm_admin_csrf"
+    #: Header CSRF riêng của trang quản trị (khác `X-CSRF-Token` của Website).
+    ADMIN_CSRF_HEADER_NAME: str = "X-SM-Admin-CSRF"
+    #: `Path` của cookie refresh quản trị — giới hạn đúng các endpoint admin auth.
+    ADMIN_AUTH_COOKIE_PATH: str = "/api/auth/admin"
+    #: `SameSite` của cookie quản trị: ``lax`` (khuyến nghị) hoặc ``strict``.
+    ADMIN_AUTH_COOKIE_SAMESITE: str = "lax"
+    #: `Secure` của cookie quản trị. `None` ⇒ bật khi APP_ENV=production HOẶC HTTPS.
+    ADMIN_AUTH_COOKIE_SECURE: bool | None = None
+    #: `Domain` của cookie quản trị. Rỗng ⇒ host-only. Khi Admin và API ở hai
+    #: subdomain (`admin.stockmate.io.vn` + `api.stockmate.io.vn`) cần đặt
+    #: `.stockmate.io.vn` để JS của Admin đọc được cookie CSRF (double-submit).
+    ADMIN_AUTH_COOKIE_DOMAIN: str = ""
+
     # ------------------------------------------------------------- HTTP client
     #: Timeout mặc định cho các lời gọi HTTP ra ngoài (giây).
     HTTP_TIMEOUT: float = Field(default=15.0, gt=0, le=120)
@@ -202,6 +253,25 @@ class Settings(BaseSettings):
     CACHE_TTL_NEWS_CATEGORIES: int = Field(default=900, ge=1, le=86400)
     #: Thời gian giữ stale để cứu khi nguồn công khai lỗi (0 = không dùng).
     CACHE_STALE_FINANCIAL: int = Field(default=3600, ge=0, le=86400)
+    #: ADMIN01: TTL (giây) cache in-process cho các phép đếm bảng lớn của dashboard
+    #: quản trị (``stock_prices``, ``news``). 0 = tắt cache (đếm trực tiếp mỗi lần).
+    ADMIN_DASHBOARD_COUNT_TTL_SECONDS: int = Field(default=60, ge=0, le=3600)
+
+    # ------------------------------------------------- ADMIN03 — dữ liệu & chất lượng
+    #: Ngưỡng (ngày) coi là **quá hạn cập nhật** cho dữ liệu giá (phiên gần nhất).
+    ADMIN_DATA_STALE_PRICE_DAYS: int = Field(default=10, ge=1, le=365)
+    #: Ngưỡng (ngày) coi là quá hạn cập nhật cho báo cáo tài chính (``updated_at``).
+    ADMIN_DATA_STALE_FINANCIAL_DAYS: int = Field(default=60, ge=1, le=730)
+    #: Khoảng ngày tối đa cho một truy vấn lịch sử giá ở trang quản trị (chống nạp
+    #: cả bảng ``stock_prices`` vào RAM trên VPS 2GB).
+    ADMIN_MARKET_MAX_RANGE_DAYS: int = Field(default=730, ge=30, le=3650)
+    #: Số điểm tối đa của biểu đồ giá (downsample đều nếu nhiều hơn).
+    ADMIN_MARKET_CHART_MAX_POINTS: int = Field(default=240, ge=20, le=1000)
+    #: TTL (giây) cache in-process cho thống kê toàn bảng của trang dữ liệu thị
+    #: trường / chất lượng dữ liệu. 0 = tắt cache.
+    ADMIN_DATA_QUALITY_CACHE_TTL_SECONDS: int = Field(default=60, ge=0, le=3600)
+    #: ADMIN04 — cache in-process cho thống kê tin tức/trùng lặp (giây; 0 = tắt).
+    ADMIN_CONTENT_CACHE_TTL_SECONDS: int = Field(default=60, ge=0, le=3600)
 
     # ----------------------------------------------------- Price alerts / jobs
     #: Giá trong `stocks` cũ hơn số phút này bị coi là stale ⇒ không gửi alert.
@@ -251,6 +321,145 @@ class Settings(BaseSettings):
     #: Allowlist bổ sung (tên procedure, cách nhau bởi dấu phẩy) — vẫn phải là admin.
     STORE_PROCEDURE_ALLOWLIST: str = ""
 
+    # --------------------------------------------------- Collector API (ADMIN05A)
+    #: Feature flag: mặc định TẮT. Khi tắt toàn bộ ``/api/collector/*`` trả 404
+    #: (không lộ sự tồn tại của endpoint) — triển khai mã trước không đổi hành vi.
+    COLLECTOR_API_ENABLED: bool = False
+    #: Khoá gốc để suy ra khoá riêng cho từng collector:
+    #: ``collector_secret = HMAC-SHA256(COLLECTOR_MASTER_KEY, "stockmate-collector:" + id)``.
+    #: DB chỉ lưu metadata collector (không lưu secret) ⇒ thu hồi bằng cách tắt bản ghi.
+    #: Bắt buộc >= 32 ký tự khi bật COLLECTOR_API_ENABLED. Không log giá trị.
+    COLLECTOR_MASTER_KEY: str = ""
+    #: Dung sai timestamp (giây) và cửa sổ lưu nonce chống replay.
+    COLLECTOR_SIGNATURE_TOLERANCE_SECONDS: int = Field(default=300, ge=30, le=1800)
+    #: Giới hạn request / phút cho mỗi collector id.
+    COLLECTOR_RATE_LIMIT_PER_MINUTE: int = Field(default=120, ge=1, le=6000)
+    #: Kích thước body tối đa (byte) cho các endpoint collector.
+    COLLECTOR_MAX_BODY_BYTES: int = Field(default=1024 * 1024, ge=1024, le=8 * 1024 * 1024)
+    #: Số item tối đa / request cho tin tức và giá.
+    COLLECTOR_MAX_NEWS_ITEMS: int = Field(default=100, ge=1, le=500)
+    COLLECTOR_MAX_PRICE_ITEMS: int = Field(default=500, ge=1, le=5000)
+    #: Thời hạn lease khi giao công việc cho collector (giây) + trần theo yêu cầu.
+    COLLECTOR_JOB_LEASE_SECONDS: int = Field(default=900, ge=30, le=3600)
+    #: Số lần thử tối đa cho một job trước khi đánh dấu thất bại cuối cùng.
+    COLLECTOR_JOB_MAX_ATTEMPTS: int = Field(default=3, ge=1, le=10)
+    #: Chu kỳ tạo job đồng bộ tin tức / giá (phút). 0 = không tự tạo job.
+    COLLECTOR_NEWS_INTERVAL_MINUTES: int = Field(default=15, ge=0, le=1440)
+    COLLECTOR_PRICES_INTERVAL_MINUTES: int = Field(default=5, ge=0, le=1440)
+    #: Bật/tắt từng loại job do API tạo.
+    COLLECTOR_NEWS_JOB_ENABLED: bool = True
+    COLLECTOR_PRICES_JOB_ENABLED: bool = True
+    #: Số mã tối đa trong payload 1 job đồng bộ (giữ payload + tải nguồn nhỏ).
+    COLLECTOR_NEWS_MAX_SYMBOLS: int = Field(default=30, ge=1, le=500)
+    COLLECTOR_PRICES_SYMBOLS_PER_JOB: int = Field(default=120, ge=1, le=2000)
+    #: Tham số lấy danh sách tin cho job (trang × kích thước trang).
+    COLLECTOR_NEWS_PAGES: int = Field(default=1, ge=1, le=5)
+    COLLECTOR_NEWS_PAGE_SIZE: int = Field(default=10, ge=1, le=50)
+    #: Trần số tin collector gửi mỗi job (tránh tải nguồn quá lớn trên 1 vCPU).
+    COLLECTOR_NEWS_MAX_ITEMS_PER_JOB: int = Field(default=40, ge=1, le=500)
+    #: Nguồn danh sách mã cho job tin tức: ``watchlist`` (mã người dùng quan tâm)
+    #: hoặc ``all`` (toàn bộ ``stocks`` đang hoạt động).
+    COLLECTOR_NEWS_SYMBOL_SOURCE: str = "watchlist"
+    #: Số bản ghi heartbeat giữ lại (ngày) trước khi dọn.
+    COLLECTOR_HEARTBEAT_RETENTION_DAYS: int = Field(default=7, ge=1, le=365)
+    #: Collector được coi là "im lặng" sau bao lâu không heartbeat (giây).
+    COLLECTOR_HEARTBEAT_STALE_SECONDS: int = Field(default=180, ge=30, le=86400)
+
+    # ------------------------------------- Collector mở rộng nguồn (ADMIN05B)
+    #: Chu kỳ (phút) + bật/tắt cho từng loại job mới. 0 = không tự tạo job.
+    COLLECTOR_COMPANY_PROFILE_INTERVAL_MINUTES: int = Field(default=1440, ge=0, le=10080)
+    COLLECTOR_EVENTS_INTERVAL_MINUTES: int = Field(default=720, ge=0, le=10080)
+    COLLECTOR_FINANCIAL_INTERVAL_MINUTES: int = Field(default=1440, ge=0, le=10080)
+    COLLECTOR_COMPANY_PROFILE_JOB_ENABLED: bool = True
+    COLLECTOR_EVENTS_JOB_ENABLED: bool = True
+    COLLECTOR_FINANCIAL_JOB_ENABLED: bool = True
+    #: Số mã tối đa/job cho các nguồn mới (luân phiên theo offset, không bỏ sót mã).
+    COLLECTOR_PROFILE_SYMBOLS_PER_JOB: int = Field(default=80, ge=1, le=2000)
+    COLLECTOR_EVENTS_SYMBOLS_PER_JOB: int = Field(default=60, ge=1, le=2000)
+    COLLECTOR_FINANCIAL_SYMBOLS_PER_JOB: int = Field(default=30, ge=1, le=2000)
+    #: Số item tối đa / request cho từng nguồn mới.
+    COLLECTOR_MAX_PROFILE_ITEMS: int = Field(default=200, ge=1, le=2000)
+    COLLECTOR_MAX_EVENT_ITEMS: int = Field(default=1000, ge=1, le=5000)
+    COLLECTOR_MAX_FINANCIAL_ITEMS: int = Field(default=500, ge=1, le=5000)
+    #: Retention (ngày) cho dữ liệu vận hành collector (không chạm dữ liệu nghiệp vụ).
+    COLLECTOR_JOB_RETENTION_DAYS: int = Field(default=30, ge=1, le=365)
+    COLLECTOR_RESULT_RETENTION_DAYS: int = Field(default=30, ge=1, le=365)
+    #: TTL cache ngắn cho tổng hợp trang Trung tâm đồng bộ (giảm tải VPS 2GB).
+    ADMIN_SYNC_CACHE_TTL_SECONDS: int = Field(default=15, ge=0, le=600)
+    #: Số bản ghi heartbeat gần nhất trả cho biểu đồ RAM/CPU.
+    ADMIN_SYNC_HEARTBEAT_SERIES: int = Field(default=60, ge=5, le=360)
+
+    # ------------------------- Data Sync Management (ADMIN05B — job engine)
+    #: Worker độc lập (``python -m app.scripts.sync_worker``) — định danh mặc định.
+    #: Rỗng ⇒ ``<hostname>-<pid>`` (worker tự sinh và ghi vào DB).
+    SYNC_WORKER_ID: str = ""
+    #: Chu kỳ poll hàng đợi khi không có việc (giây).
+    SYNC_WORKER_POLL_SECONDS: int = Field(default=5, ge=1, le=120)
+    #: Thời hạn lease của 1 job đang chạy (giây) — quá hạn ⇒ coi như worker chết.
+    SYNC_WORKER_LEASE_SECONDS: int = Field(default=120, ge=30, le=3600)
+    #: Chu kỳ worker cập nhật heartbeat job (giây).
+    SYNC_WORKER_HEARTBEAT_SECONDS: int = Field(default=15, ge=5, le=300)
+    #: Worker bị coi là OFFLINE nếu không heartbeat quá số giây này.
+    SYNC_WORKER_HEARTBEAT_TIMEOUT_SECONDS: int = Field(default=90, ge=20, le=900)
+    #: Số job đồng thời tối đa (mặc định 1 — VPS 2GB chỉ chạy 1 tác vụ nặng).
+    SYNC_MAX_CONCURRENT_JOBS: int = Field(default=1, ge=1, le=4)
+    #: Timeout mặc định của 1 job (giây) khi job không khai báo.
+    SYNC_JOB_TIMEOUT_SECONDS: int = Field(default=1800, ge=30, le=21600)
+    #: Số lần retry mặc định cho 1 đơn vị (mã/dataset) khi nguồn lỗi tạm thời.
+    SYNC_JOB_MAX_RETRIES: int = Field(default=2, ge=0, le=5)
+    #: Backoff cơ sở (giây) — exponential: base * 2^attempt, trần 30s.
+    SYNC_JOB_RETRY_BACKOFF_SECONDS: float = Field(default=2.0, ge=0.1, le=30)
+    #: Số lần tự phục hồi tối đa của 1 job khi worker mất heartbeat (không vòng lặp vô hạn).
+    SYNC_JOB_RECOVERY_MAX_RETRIES: int = Field(default=1, ge=0, le=3)
+    #: Delay mặc định giữa các request tới nguồn (ms).
+    SYNC_DEFAULT_DELAY_MS: int = Field(default=200, ge=0, le=10000)
+    #: Retention lịch sử job chi tiết (ngày) — mặc định 30 ngày.
+    SYNC_HISTORY_RETENTION_DAYS: int = Field(default=30, ge=1, le=365)
+    #: Retention log job (ngày).
+    SYNC_LOG_RETENTION_DAYS: int = Field(default=30, ge=1, le=365)
+    #: Số dòng log tối đa giữ cho mỗi job (chống phình DB trên VPS 20GB).
+    SYNC_LOG_MAX_ROWS_PER_JOB: int = Field(default=500, ge=50, le=5000)
+    #: Scheduler chạy cùng worker (bật/tắt).
+    SYNC_SCHEDULER_ENABLED: bool = True
+    #: Múi giờ tính lịch đồng bộ (spec: Asia/Ho_Chi_Minh).
+    SYNC_SCHEDULER_TIMEZONE: str = "Asia/Ho_Chi_Minh"
+    #: Tần suất tối thiểu giữa 2 lần chạy của 1 lịch (phút) — bảo vệ VPS 2GB.
+    SYNC_SCHEDULE_MIN_INTERVAL_MINUTES: int = Field(default=5, ge=1, le=1440)
+    #: Ngưỡng (ngày) cảnh báo giá quá hạn trên dashboard chất lượng.
+    SYNC_QUALITY_STALE_PRICE_DAYS: int = Field(default=5, ge=1, le=365)
+    #: Số vấn đề tối đa ghi nhận cho mỗi loại kiểm tra (chống tải cả bảng vào RAM).
+    SYNC_QUALITY_MAX_ISSUES_PER_CHECK: int = Field(default=300, ge=10, le=2000)
+
+    # ------------------- Unified Sync (ADMIN05C — một scheduler, một job engine)
+    #: Scheduler thống nhất (``sync_hub``) là nơi DUY NHẤT tạo job theo lịch.
+    #: Khi bật, ``collector_service.ensure_due_jobs`` (cron collector cũ) ngừng
+    #: tự tạo job ⇒ không còn 2 scheduler chạy song song.
+    SYNC_UNIFIED_SCHEDULER_ENABLED: bool = True
+    #: Thời hạn (giây) của khóa scheduler trong DB (chống 2 VPS/2 worker chạy cùng lúc).
+    SYNC_SCHEDULER_LEASE_SECONDS: int = Field(default=60, ge=10, le=600)
+    #: Chu kỳ gia hạn lease trong lúc chạy 1 đơn vị dài (giây).
+    SYNC_LEASE_RENEW_SECONDS: int = Field(default=20, ge=5, le=300)
+    #: Bật cầu nối lịch collector cũ (``collector_task_schedules``) vào scheduler thống nhất.
+    SYNC_LEGACY_BRIDGE_ENABLED: bool = True
+    #: Collector cũ tự tạo job theo lịch trong ``/api/collector/jobs/claim``
+    #: (mặc định BẬT để giữ tương thích ngược). Đặt ``false`` sau cutover ⇒
+    #: scheduler thống nhất là nơi duy nhất tạo job (dùng ``SYNC_LEGACY_BRIDGE``).
+    SYNC_LEGACY_COLLECTOR_SCHEDULER_ENABLED: bool = True
+    #: Capability worker được phép nhận (CSV job_type). Rỗng = mọi loại hỗ trợ.
+    SYNC_WORKER_CAPABILITIES: str = ""
+    #: Transport của worker: ``db`` (cùng VPS) hoặc ``api`` (VPS Collector qua HTTPS+HMAC).
+    SYNC_WORKER_TRANSPORT: str = "db"
+    #: Cho phép worker qua API (VPS Collector) đăng ký/claim job của job engine.
+    SYNC_REMOTE_WORKER_ENABLED: bool = True
+
+    # --------------------------------- Durable news notify queue (ADMIN05A)
+    #: Số lần xử lý tối đa của 1 tin trong hàng đợi thông báo bền vững.
+    NEWS_NOTIFY_QUEUE_MAX_ATTEMPTS: int = Field(default=5, ge=1, le=20)
+    #: Backoff cơ sở giữa các lần thử lại hàng đợi (phút).
+    NEWS_NOTIFY_QUEUE_BACKOFF_MINUTES: int = Field(default=5, ge=1, le=1440)
+    #: Lease khi một tiến trình đang xử lý 1 dòng hàng đợi (phút).
+    NEWS_NOTIFY_QUEUE_LEASE_MINUTES: int = Field(default=5, ge=1, le=120)
+
     # -------------------------------------------------------------- Validators
     @field_validator("JWT_SECRET_KEY")
     @classmethod
@@ -298,6 +507,88 @@ class Settings(BaseSettings):
             self.DEBUG = False
         return self
 
+    @model_validator(mode="after")
+    def _validate_collector_settings(self) -> "Settings":
+        """ADMIN05A: khi bật Collector API phải có master key đủ mạnh."""
+        if self.COLLECTOR_API_ENABLED:
+            key = (self.COLLECTOR_MASTER_KEY or "").strip()
+            if len(key) < 32:
+                raise ValueError(
+                    "COLLECTOR_API_ENABLED=true yêu cầu COLLECTOR_MASTER_KEY "
+                    "(>= 32 ký tự). Sinh bằng: python -c \"import secrets; "
+                    "print(secrets.token_urlsafe(48))\""
+                )
+            if key.lower() in _WEAK_SECRET_VALUES:
+                raise ValueError("COLLECTOR_MASTER_KEY đang dùng giá trị mặc định.")
+        source = (self.COLLECTOR_NEWS_SYMBOL_SOURCE or "").strip().lower()
+        if source not in {"watchlist", "all"}:
+            raise ValueError(
+                "COLLECTOR_NEWS_SYMBOL_SOURCE chỉ nhận 'watchlist' hoặc 'all'."
+            )
+        self.COLLECTOR_NEWS_SYMBOL_SOURCE = source
+        return self
+
+    # -------------------------------------------------------------- Validators
+    @field_validator(
+        "WEB_AUTH_COOKIE_ENABLED",
+        "WEB_AUTH_COOKIE_SECURE",
+        "ADMIN_AUTH_COOKIE_ENABLED",
+        "ADMIN_AUTH_COOKIE_SECURE",
+        mode="before",
+    )
+    @classmethod
+    def _empty_string_is_unset(cls, value: object) -> object:
+        """``KEY=`` trong file .env ⇒ coi như chưa đặt (None) thay vì lỗi parse."""
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("WEB_AUTH_COOKIE_DOMAIN", mode="before")
+    @classmethod
+    def _validate_cookie_domain(cls, value: object) -> object:
+        """Chuẩn hoá + validate Domain cookie (rỗng ⇒ host-only).
+
+        Chặn cấu hình sai kiểu ``https://...``, ``host:port``, ``/path`` hoặc IP
+        ⇒ tránh phát cookie sai phạm vi/không xoá được về sau.
+        """
+        if value is None:
+            return ""
+        raw = str(value).strip().lower()
+        if not raw:
+            return ""
+        from app.core.web_auth_cookies import normalize_cookie_domain
+
+        return normalize_cookie_domain(raw)
+
+    @field_validator("ADMIN_AUTH_COOKIE_DOMAIN", mode="before")
+    @classmethod
+    def _validate_admin_cookie_domain(cls, value: object) -> object:
+        """Chuẩn hoá + validate Domain cookie quản trị (rỗng ⇒ host-only)."""
+        if value is None:
+            return ""
+        raw = str(value).strip().lower()
+        if not raw:
+            return ""
+        from app.core.web_auth_cookies import normalize_cookie_domain
+
+        return normalize_cookie_domain(raw)
+
+    @field_validator("ADMIN_AUTH_COOKIE_PATH", mode="before")
+    @classmethod
+    def _validate_admin_cookie_path(cls, value: object) -> object:
+        """``Path`` cookie refresh quản trị phải nằm dưới ``/api/auth/admin``."""
+        raw = str(value or "").strip()
+        if not raw:
+            return "/api/auth/admin"
+        if not raw.startswith("/") or ".." in raw or ";" in raw:
+            raise ValueError("ADMIN_AUTH_COOKIE_PATH không hợp lệ.")
+        normalized = raw.rstrip("/") or "/"
+        if not normalized.startswith("/api/auth/admin"):
+            raise ValueError(
+                "ADMIN_AUTH_COOKIE_PATH phải là /api/auth/admin (hoặc thư mục con của nó)."
+            )
+        return normalized
+
     # -------------------------------------------------------------- Properties
     @property
     def is_production(self) -> bool:
@@ -315,6 +606,38 @@ class Settings(BaseSettings):
             origins = list(_DEV_CORS_ORIGINS)
         # Loại trùng nhưng giữ thứ tự.
         return list(dict.fromkeys(origins))
+
+    @property
+    def web_auth_cookie_enabled(self) -> bool:
+        """Cookie HttpOnly cho Website có bật không?
+
+        ``None`` ⇒ bật ở mọi môi trường **trừ** production (production cần bật
+        tường minh bằng ``WEB_AUTH_COOKIE_ENABLED=true`` khi đã có HTTPS).
+        """
+        if self.WEB_AUTH_COOKIE_ENABLED is None:
+            return not self.is_production
+        return bool(self.WEB_AUTH_COOKIE_ENABLED)
+
+    @property
+    def web_auth_cookie_samesite(self) -> str:
+        value = (self.WEB_AUTH_COOKIE_SAMESITE or "lax").strip().lower()
+        return value if value in {"lax", "strict", "none"} else "lax"
+
+    @property
+    def admin_auth_cookie_enabled(self) -> bool:
+        """Cookie HttpOnly riêng cho trang quản trị có bật không?
+
+        ``None`` ⇒ **BẬT ở mọi môi trường** (kể cả production): refresh token quản
+        trị không được rơi vào JavaScript storage. Chỉ tắt tường minh khi debug.
+        """
+        if self.ADMIN_AUTH_COOKIE_ENABLED is None:
+            return True
+        return bool(self.ADMIN_AUTH_COOKIE_ENABLED)
+
+    @property
+    def admin_auth_cookie_samesite(self) -> str:
+        value = (self.ADMIN_AUTH_COOKIE_SAMESITE or "lax").strip().lower()
+        return value if value in {"lax", "strict", "none"} else "lax"
 
     @property
     def pdf_proxy_allowed_hosts(self) -> tuple[str, ...]:
@@ -397,6 +720,34 @@ class Settings(BaseSettings):
             "PDF_PROXY_MAX_REDIRECTS": self.PDF_PROXY_MAX_REDIRECTS,
             "STORE_ENDPOINT_ENABLED": self.STORE_ENDPOINT_ENABLED,
             "STORE_PROCEDURE_ALLOWLIST": list(self.store_procedure_allowlist),
+            "WEB_AUTH_COOKIE_ENABLED": self.web_auth_cookie_enabled,
+            "WEB_AUTH_COOKIE_SAMESITE": self.web_auth_cookie_samesite,
+            "WEB_AUTH_COOKIE_SECURE": self.WEB_AUTH_COOKIE_SECURE,
+            "WEB_AUTH_COOKIE_DOMAIN_SET": bool(self.WEB_AUTH_COOKIE_DOMAIN),
+            "ADMIN_AUTH_COOKIE_ENABLED": self.admin_auth_cookie_enabled,
+            "ADMIN_AUTH_COOKIE_NAME": self.ADMIN_AUTH_COOKIE_NAME,
+            "ADMIN_CSRF_COOKIE_NAME": self.ADMIN_CSRF_COOKIE_NAME,
+            "ADMIN_CSRF_HEADER_NAME": self.ADMIN_CSRF_HEADER_NAME,
+            "ADMIN_AUTH_COOKIE_PATH": self.ADMIN_AUTH_COOKIE_PATH,
+            "ADMIN_AUTH_COOKIE_SAMESITE": self.admin_auth_cookie_samesite,
+            "ADMIN_AUTH_COOKIE_SECURE": self.ADMIN_AUTH_COOKIE_SECURE,
+            "ADMIN_AUTH_COOKIE_DOMAIN_SET": bool(self.ADMIN_AUTH_COOKIE_DOMAIN),
+            "COLLECTOR_API_ENABLED": self.COLLECTOR_API_ENABLED,
+            "COLLECTOR_MASTER_KEY_SET": bool(self.COLLECTOR_MASTER_KEY),
+            "COLLECTOR_SIGNATURE_TOLERANCE_SECONDS": self.COLLECTOR_SIGNATURE_TOLERANCE_SECONDS,
+            "COLLECTOR_RATE_LIMIT_PER_MINUTE": self.COLLECTOR_RATE_LIMIT_PER_MINUTE,
+            "COLLECTOR_MAX_BODY_BYTES": self.COLLECTOR_MAX_BODY_BYTES,
+            "COLLECTOR_MAX_NEWS_ITEMS": self.COLLECTOR_MAX_NEWS_ITEMS,
+            "COLLECTOR_MAX_PRICE_ITEMS": self.COLLECTOR_MAX_PRICE_ITEMS,
+            "COLLECTOR_JOB_LEASE_SECONDS": self.COLLECTOR_JOB_LEASE_SECONDS,
+            "COLLECTOR_JOB_MAX_ATTEMPTS": self.COLLECTOR_JOB_MAX_ATTEMPTS,
+            "COLLECTOR_NEWS_INTERVAL_MINUTES": self.COLLECTOR_NEWS_INTERVAL_MINUTES,
+            "COLLECTOR_PRICES_INTERVAL_MINUTES": self.COLLECTOR_PRICES_INTERVAL_MINUTES,
+            "COLLECTOR_NEWS_JOB_ENABLED": self.COLLECTOR_NEWS_JOB_ENABLED,
+            "COLLECTOR_PRICES_JOB_ENABLED": self.COLLECTOR_PRICES_JOB_ENABLED,
+            "COLLECTOR_NEWS_SYMBOL_SOURCE": self.COLLECTOR_NEWS_SYMBOL_SOURCE,
+            "NEWS_NOTIFY_QUEUE_MAX_ATTEMPTS": self.NEWS_NOTIFY_QUEUE_MAX_ATTEMPTS,
+            "NEWS_NOTIFY_QUEUE_BACKOFF_MINUTES": self.NEWS_NOTIFY_QUEUE_BACKOFF_MINUTES,
         }
 
 

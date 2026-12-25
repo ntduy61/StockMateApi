@@ -719,6 +719,11 @@ def sync_financial_metrics():
 
             for future in as_completed(futures):
 
+                # ADMIN05C: checkpoint hợp tác (hủy/timeout/lease) khi chạy trong job engine.
+                from app.services import sync_control
+
+                sync_control.tick()
+
                 stock = futures[future]
 
                 try:
@@ -1587,6 +1592,11 @@ def sync_financial_report_summary():
             }
 
             for future in as_completed(futures):
+
+                # ADMIN05C: checkpoint hợp tác (hủy/timeout/lease) khi chạy trong job engine.
+                from app.services import sync_control
+
+                sync_control.tick()
 
                 stock = futures[future]
 

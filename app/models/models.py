@@ -303,4 +303,41 @@ class UserSessionTokenHistory(Base):
     session = relationship("UserSession")
 
 
+class AdminAuditLog(Base):
+    """Nhật ký hoạt động quản trị (ADMIN02).
+
+    - Ghi các thao tác nhạy cảm: khóa/mở khóa tài khoản, sửa thông tin cơ bản,
+      thu hồi phiên đăng nhập.
+    - **Không bao giờ** lưu mật khẩu, token, secret hay hash token: ``details``
+      là JSON đã được lọc ở ``app.services.admin_audit``.
+    - Không đặt FK tới ``users`` để nhật ký còn nguyên khi tài khoản bị xoá theo
+      yêu cầu người dùng; lưu kèm ``admin_username`` / ``target_username`` dạng
+      snapshot.
+    - Tương thích MariaDB 10.1.48: ``details`` dùng ``TEXT`` (không dùng kiểu
+      ``JSON`` vì 10.1 chưa có kiểu JSON thực sự).
+    """
+
+    __tablename__ = "admin_audit_logs"
+    __table_args__ = (
+        Index("idx_admin_audit_created", "created_at"),
+        Index("idx_admin_audit_admin", "admin_user_id"),
+        Index("idx_admin_audit_target", "target_user_id"),
+        Index("idx_admin_audit_action", "action"),
+    )
+
+    id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, autoincrement=True
+    )
+    admin_user_id: Mapped[int | None] = mapped_column(BigInteger)
+    admin_username: Mapped[str | None] = mapped_column(String(50))
+    action: Mapped[str] = mapped_column(String(64), nullable=False)
+    target_user_id: Mapped[int | None] = mapped_column(BigInteger)
+    target_username: Mapped[str | None] = mapped_column(String(50))
+    details: Mapped[str | None] = mapped_column(Text)
+    ip_address: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[object] = mapped_column(
+        DateTime, server_default=text("CURRENT_TIMESTAMP")
+    )
+
+
 

@@ -20,6 +20,7 @@ import secrets
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -227,6 +228,22 @@ def _next_expiry(session: UserSession, now: datetime) -> datetime:
     return min(sliding, absolute_cap)
 
 
+#: Số lần thử lại khi MariaDB báo deadlock/lock wait (errno 1213 / 1205) trong lúc
+#: rotate. Đây là hành vi bình thường của InnoDB khi 2 request refresh cùng phiên
+#: chạy song song: một bên thắng, bên còn lại **phải** nhận 401 (reuse/revoked)
+#: chứ không phải 500.
+ROTATE_LOCK_RETRY_ATTEMPTS = 3
+
+
+def _is_retryable_lock_error(exc: BaseException) -> bool:
+    """MariaDB/MySQL deadlock (1213) hoặc lock wait timeout (1205)?"""
+    origin = getattr(exc, "orig", exc)
+    args = getattr(origin, "args", ()) or ()
+    if not args:
+        return False
+    return args[0] in {1205, 1213}
+
+
 def rotate_refresh_token(
     db: Session,
     raw_token: str,
@@ -235,9 +252,43 @@ def rotate_refresh_token(
     user_agent: str | None = None,
     ip_address: str | None = None,
 ) -> tuple[UserSession, str]:
-    """Xoay vòng refresh token.
+    """Xoay vòng refresh token (tự thử lại khi gặp deadlock InnoDB).
 
     Trả về (session, refresh_token_mới). Raise ``SessionError`` nếu không hợp lệ.
+
+    PRODUCTION_01: 2 request refresh **đồng thời** trên cùng phiên có thể gây
+    deadlock (errno 1213) ở MariaDB ⇒ trước đây API trả 500. Nay: rollback và
+    thử lại tối đa ``ROTATE_LOCK_RETRY_ATTEMPTS`` lần; sau khi bên thắng commit,
+    bên thua đọc thấy token cũ trong lịch sử ⇒ ``SessionReuseDetectedError`` (401)
+    đúng như thiết kế.
+    """
+    last_error: OperationalError | None = None
+    for attempt in range(1, ROTATE_LOCK_RETRY_ATTEMPTS + 1):
+        try:
+            return _rotate_refresh_token_once(
+                db,
+                raw_token,
+                device_name=device_name,
+                user_agent=user_agent,
+                ip_address=ip_address,
+            )
+        except OperationalError as exc:
+            if not _is_retryable_lock_error(exc) or attempt >= ROTATE_LOCK_RETRY_ATTEMPTS:
+                raise
+            last_error = exc
+            db.rollback()
+    raise last_error  # pragma: no cover - vòng lặp luôn return/raise
+
+
+def _rotate_refresh_token_once(
+    db: Session,
+    raw_token: str,
+    *,
+    device_name: str | None = None,
+    user_agent: str | None = None,
+    ip_address: str | None = None,
+) -> tuple[UserSession, str]:
+    """Một lần xoay vòng refresh token.
 
     Phát hiện reuse **nhiều vòng**: token đã rotate (kể cả cũ hơn ``previous_token_hash``)
     được tra trong ``user_session_token_history``. Nếu khớp ⇒ coi như bị đánh cắp ⇒
@@ -255,6 +306,13 @@ def rotate_refresh_token(
             db, token_hash
         )
         if reused is not None:
+            # PRODUCTION_01: khoá dòng trước khi sửa. ``_lookup_history_session``
+            # đọc bằng snapshot (không khoá) ⇒ nếu request refresh khác vừa rotate
+            # cùng phiên, UPDATE trên bản đọc cũ làm MariaDB trả lỗi 1020
+            # ("Record has changed since last read") ⇒ 500 thay vì 401.
+            locked = _load_session_for_update(db, reused.id)
+            if locked is not None:
+                reused = locked
             now = utcnow_naive()
             grace = get_settings().REFRESH_REUSE_GRACE_SECONDS
             recently_used = (
@@ -313,6 +371,24 @@ def rotate_refresh_token(
     return session, new_raw
 
 
+def _load_session_for_update(db: Session, session_id: int) -> UserSession | None:
+    """Đọc 1 phiên bằng **khoá dòng** (MariaDB/InnoDB); SQLite đọc thường.
+
+    PRODUCTION_01: trước đây ``revoke_session`` dùng ``db.get()`` (snapshot read
+    REPEATABLE READ) rồi UPDATE. Khi một transaction khác (refresh rotation /
+    logout khác) vừa sửa dòng đó, MariaDB trả lỗi
+    ``1020 Record has changed since last read in table 'user_sessions'`` ⇒ API
+    logout có thể trả 500 khi refresh và logout chạy đồng thời.
+
+    ``SELECT ... FOR UPDATE`` + ``populate_existing`` ⇒ luôn đọc giá trị mới
+    nhất sau khi chờ khoá, không UPDATE trên bản đọc cũ.
+    """
+    stmt = select(UserSession).where(UserSession.id == session_id)
+    if db.bind is not None and db.bind.dialect.name != "sqlite":
+        stmt = stmt.with_for_update()
+    return db.execute(stmt.execution_options(populate_existing=True)).scalars().first()
+
+
 def revoke_session(
     db: Session,
     session_id: int,
@@ -321,7 +397,7 @@ def revoke_session(
     commit: bool = True,
 ) -> bool:
     """Thu hồi 1 phiên. Idempotent: trả về True nếu có thay đổi."""
-    session = db.get(UserSession, session_id)
+    session = _load_session_for_update(db, session_id)
     if session is None or session.revoked_at is not None:
         return False
     session.revoked_at = utcnow_naive()
@@ -329,6 +405,39 @@ def revoke_session(
     if commit:
         db.commit()
     return True
+
+
+def find_session_by_refresh_token(
+    db: Session,
+    raw_token: str,
+    *,
+    for_update: bool = False,
+) -> UserSession | None:
+    """Tìm phiên sở hữu refresh token (current / previous / lịch sử rotation).
+
+    Trả ``None`` nếu token rỗng hoặc không khớp phiên nào. Chỉ đọc, không đổi
+    trạng thái — dùng để xác định *phiên nào* đang nắm cookie trước khi thu hồi
+    hoặc xoá cookie.
+
+    ``for_update=True``: khoá dòng (MariaDB/InnoDB) khi sắp thu hồi — xem
+    ``_load_session_for_update`` (tránh lỗi 1020 khi refresh/logout đồng thời).
+    """
+    if not raw_token:
+        return None
+    token_hash = hash_refresh_token(raw_token)
+    stmt = select(UserSession).where(
+        (UserSession.refresh_token_hash == token_hash)
+        | (UserSession.previous_token_hash == token_hash)
+    )
+    if for_update and db.bind is not None and db.bind.dialect.name != "sqlite":
+        stmt = stmt.with_for_update()
+    session = db.execute(stmt.execution_options(populate_existing=True)).scalars().first()
+    if session is None:
+        # Token đã rotate từ lâu (lịch sử) — vẫn xác định đúng phiên sở hữu.
+        session = _lookup_history_session(db, token_hash)
+        if session is not None and for_update:
+            session = _load_session_for_update(db, session.id)
+    return session
 
 
 def revoke_by_refresh_token(
@@ -343,15 +452,7 @@ def revoke_by_refresh_token(
     """
     if not raw_token:
         return False
-    token_hash = hash_refresh_token(raw_token)
-    stmt = select(UserSession).where(
-        (UserSession.refresh_token_hash == token_hash)
-        | (UserSession.previous_token_hash == token_hash)
-    )
-    session = db.execute(stmt).scalars().first()
-    if session is None:
-        # Token đã rotate từ lâu (lịch sử) — vẫn thu hồi đúng phiên sở hữu.
-        session = _lookup_history_session(db, token_hash)
+    session = find_session_by_refresh_token(db, raw_token, for_update=True)
     if session is None:
         return False
     if session.revoked_at is not None:
@@ -372,12 +473,15 @@ def revoke_all_sessions(
     commit: bool = True,
 ) -> int:
     """Thu hồi toàn bộ phiên của user (trừ ``except_session_id`` nếu có)."""
-    sessions = db.execute(
-        select(UserSession).where(
-            UserSession.user_id == user_id,
-            UserSession.revoked_at.is_(None),
-        )
-    ).scalars().all()
+    stmt = select(UserSession).where(
+        UserSession.user_id == user_id,
+        UserSession.revoked_at.is_(None),
+    )
+    # Khoá dòng (MariaDB/InnoDB) trước khi sửa: tránh lỗi 1020 khi một phiên
+    # đang được refresh/logout đồng thời (xem ``_load_session_for_update``).
+    if db.bind is not None and db.bind.dialect.name != "sqlite":
+        stmt = stmt.with_for_update()
+    sessions = db.execute(stmt.execution_options(populate_existing=True)).scalars().all()
 
     now = utcnow_naive()
     count = 0
@@ -493,6 +597,7 @@ def cleanup_expired_sessions(
 
 
 __all__ = [
+    "ROTATE_LOCK_RETRY_ATTEMPTS",
     "SessionError",
     "SessionExpiredError",
     "SessionInvalidError",
@@ -500,6 +605,7 @@ __all__ = [
     "SessionRevokedError",
     "cleanup_expired_sessions",
     "create_session",
+    "find_session_by_refresh_token",
     "generate_refresh_token",
     "get_active_session",
     "hash_refresh_token",

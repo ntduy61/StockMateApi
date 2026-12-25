@@ -510,4 +510,394 @@ CREATE INDEX IF NOT EXISTS idx_notifications_push_retry ON notifications (push_s
 CREATE INDEX IF NOT EXISTS idx_news_push_logs_retry ON news_push_logs (status, next_retry_at);
 CREATE INDEX IF NOT EXISTS idx_push_devices_ticket ON push_devices (last_ticket_id);
 
+-- ============================================================
+-- ADMIN02/ADMIN03: bảng nhật ký quản trị (giống migration 0004 —
+-- tương thích MariaDB 10.1.48: TEXT thay vì JSON, không CHECK).
+-- ADMIN03 / TASK 00: audit BẮT BUỘC trong cùng transaction với thao tác
+-- quản trị thay đổi dữ liệu ⇒ schema test cần bảng này để kiểm thử.
+-- ============================================================
+CREATE TABLE IF NOT EXISTS `admin_audit_logs` (
+  `id` bigint(20) NOT NULL AUTO_INCREMENT,
+  `admin_user_id` bigint(20) DEFAULT NULL,
+  `admin_username` varchar(50) DEFAULT NULL,
+  `action` varchar(64) NOT NULL,
+  `target_user_id` bigint(20) DEFAULT NULL,
+  `target_username` varchar(50) DEFAULT NULL,
+  `details` text DEFAULT NULL,
+  `ip_address` varchar(64) DEFAULT NULL,
+  `created_at` datetime NOT NULL DEFAULT current_timestamp(),
+  PRIMARY KEY (`id`),
+  KEY `idx_admin_audit_created` (`created_at`),
+  KEY `idx_admin_audit_admin` (`admin_user_id`),
+  KEY `idx_admin_audit_target` (`target_user_id`),
+  KEY `idx_admin_audit_action` (`action`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ============================================================
+-- ADMIN05A: bảng cho StockMateCollector + hàng đợi thông báo bền vững
+-- (giống migration 0005_collector_service — MariaDB 10.1.48 compatible).
+-- ============================================================
+CREATE TABLE IF NOT EXISTS `collector_credentials` (
+  `collector_id` varchar(64) NOT NULL,
+  `name` varchar(128) NOT NULL,
+  `is_active` tinyint(4) NOT NULL DEFAULT 1,
+  `created_at` datetime NOT NULL DEFAULT current_timestamp(),
+  `revoked_at` datetime DEFAULT NULL,
+  `last_seen_at` datetime DEFAULT NULL,
+  `last_ip` varchar(64) DEFAULT NULL,
+  `notes` varchar(255) DEFAULT NULL,
+  PRIMARY KEY (`collector_id`),
+  KEY `idx_collector_credentials_active` (`is_active`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `collector_request_nonces` (
+  `id` bigint(20) NOT NULL AUTO_INCREMENT,
+  `collector_id` varchar(64) NOT NULL,
+  `nonce` varchar(64) NOT NULL,
+  `created_at` datetime NOT NULL DEFAULT current_timestamp(),
+  `expires_at` datetime NOT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_collector_request_nonces` (`collector_id`,`nonce`),
+  KEY `idx_collector_nonces_expires` (`expires_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `collector_jobs` (
+  `id` bigint(20) NOT NULL AUTO_INCREMENT,
+  `job_type` varchar(32) NOT NULL,
+  `status` varchar(16) NOT NULL DEFAULT 'queued',
+  `collector_id` varchar(64) DEFAULT NULL,
+  `payload` text DEFAULT NULL,
+  `lease_expires_at` datetime DEFAULT NULL,
+  `attempts` int(11) NOT NULL DEFAULT 0,
+  `max_attempts` int(11) NOT NULL DEFAULT 3,
+  `created_at` datetime NOT NULL DEFAULT current_timestamp(),
+  `updated_at` datetime DEFAULT NULL,
+  `started_at` datetime DEFAULT NULL,
+  `finished_at` datetime DEFAULT NULL,
+  `result` text DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_collector_jobs_status` (`status`,`job_type`),
+  KEY `idx_collector_jobs_lease` (`status`,`lease_expires_at`),
+  KEY `idx_collector_jobs_type_created` (`job_type`,`created_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `collector_sync_results` (
+  `id` bigint(20) NOT NULL AUTO_INCREMENT,
+  `job_id` bigint(20) DEFAULT NULL,
+  `collector_id` varchar(64) NOT NULL,
+  `job_type` varchar(32) NOT NULL,
+  `status` varchar(16) NOT NULL,
+  `records_affected` int(11) NOT NULL DEFAULT 0,
+  `failed` int(11) NOT NULL DEFAULT 0,
+  `duration_ms` bigint(20) DEFAULT NULL,
+  `message` varchar(500) DEFAULT NULL,
+  `details` text DEFAULT NULL,
+  `created_at` datetime NOT NULL DEFAULT current_timestamp(),
+  PRIMARY KEY (`id`),
+  KEY `idx_collector_results_collector` (`collector_id`,`created_at`),
+  KEY `idx_collector_results_job` (`job_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `collector_heartbeats` (
+  `id` bigint(20) NOT NULL AUTO_INCREMENT,
+  `collector_id` varchar(64) NOT NULL,
+  `collected_at` datetime NOT NULL DEFAULT current_timestamp(),
+  `queue_pending` int(11) NOT NULL DEFAULT 0,
+  `queue_bytes` bigint(20) NOT NULL DEFAULT 0,
+  `last_error` varchar(255) DEFAULT NULL,
+  `version` varchar(32) DEFAULT NULL,
+  `hostname` varchar(128) DEFAULT NULL,
+  `uptime_seconds` bigint(20) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_collector_heartbeats_collector` (`collector_id`,`collected_at`),
+  KEY `idx_collector_heartbeats_time` (`collected_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `news_notify_queue` (
+  `id` bigint(20) NOT NULL AUTO_INCREMENT,
+  `news_id` bigint(20) NOT NULL,
+  `status` varchar(16) NOT NULL DEFAULT 'pending',
+  `attempts` int(11) NOT NULL DEFAULT 0,
+  `next_retry_at` datetime DEFAULT NULL,
+  `last_error` varchar(255) DEFAULT NULL,
+  `created_at` datetime NOT NULL DEFAULT current_timestamp(),
+  `updated_at` datetime DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_news_notify_queue_news` (`news_id`),
+  KEY `idx_news_notify_queue_status` (`status`,`next_retry_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ============================================================
+-- ADMIN05B: migration 0006_collector_sync_admin (additive)
+--   - collector_jobs: lease_token / cancel / priority / tiến độ
+--   - collector_heartbeats: tài nguyên thật (CPU/RAM/disk/load)
+--   - stocks: price_source_at / price_fetched_at / price_updated_at
+--   - collector_task_schedules: lịch từng tác vụ đồng bộ
+-- ============================================================
+ALTER TABLE collector_jobs ADD COLUMN IF NOT EXISTS lease_token VARCHAR(64) NULL AFTER collector_id;
+ALTER TABLE collector_jobs ADD COLUMN IF NOT EXISTS cancel_requested SMALLINT NOT NULL DEFAULT 0 AFTER lease_token;
+ALTER TABLE collector_jobs ADD COLUMN IF NOT EXISTS priority INT NOT NULL DEFAULT 100 AFTER cancel_requested;
+ALTER TABLE collector_jobs ADD COLUMN IF NOT EXISTS progress_current INT NOT NULL DEFAULT 0 AFTER priority;
+ALTER TABLE collector_jobs ADD COLUMN IF NOT EXISTS progress_total INT NOT NULL DEFAULT 0 AFTER progress_current;
+ALTER TABLE collector_jobs ADD COLUMN IF NOT EXISTS progress_message VARCHAR(255) NULL AFTER progress_total;
+ALTER TABLE collector_jobs ADD COLUMN IF NOT EXISTS progress_updated_at DATETIME NULL AFTER progress_message;
+ALTER TABLE collector_heartbeats ADD COLUMN IF NOT EXISTS queue_dead INT NOT NULL DEFAULT 0 AFTER queue_bytes;
+ALTER TABLE collector_heartbeats ADD COLUMN IF NOT EXISTS cpu_percent DECIMAL(6,2) NULL AFTER uptime_seconds;
+ALTER TABLE collector_heartbeats ADD COLUMN IF NOT EXISTS memory_percent DECIMAL(6,2) NULL AFTER cpu_percent;
+ALTER TABLE collector_heartbeats ADD COLUMN IF NOT EXISTS mem_used_bytes BIGINT NULL AFTER memory_percent;
+ALTER TABLE collector_heartbeats ADD COLUMN IF NOT EXISTS mem_total_bytes BIGINT NULL AFTER mem_used_bytes;
+ALTER TABLE collector_heartbeats ADD COLUMN IF NOT EXISTS disk_percent DECIMAL(6,2) NULL AFTER mem_total_bytes;
+ALTER TABLE collector_heartbeats ADD COLUMN IF NOT EXISTS disk_free_bytes BIGINT NULL AFTER disk_percent;
+ALTER TABLE collector_heartbeats ADD COLUMN IF NOT EXISTS disk_total_bytes BIGINT NULL AFTER disk_free_bytes;
+ALTER TABLE collector_heartbeats ADD COLUMN IF NOT EXISTS load_avg_1m DECIMAL(8,2) NULL AFTER disk_total_bytes;
+ALTER TABLE stocks ADD COLUMN IF NOT EXISTS price_source_at DATETIME NULL AFTER change_percent;
+ALTER TABLE stocks ADD COLUMN IF NOT EXISTS price_fetched_at DATETIME NULL AFTER price_source_at;
+ALTER TABLE stocks ADD COLUMN IF NOT EXISTS price_updated_at DATETIME NULL AFTER price_fetched_at;
+CREATE INDEX IF NOT EXISTS idx_collector_jobs_priority ON collector_jobs (status, priority, id);
+CREATE INDEX IF NOT EXISTS idx_collector_jobs_finished ON collector_jobs (status, finished_at);
+CREATE INDEX IF NOT EXISTS idx_collector_results_created ON collector_sync_results (created_at);
+CREATE INDEX IF NOT EXISTS idx_stocks_price_updated ON stocks (price_updated_at);
+CREATE TABLE IF NOT EXISTS `collector_task_schedules` (
+  `task_name` varchar(64) NOT NULL,
+  `enabled` tinyint(4) NOT NULL DEFAULT 1,
+  `interval_minutes` int(11) NOT NULL DEFAULT 60,
+  `priority` int(11) NOT NULL DEFAULT 50,
+  `window_start` varchar(5) DEFAULT NULL,
+  `window_end` varchar(5) DEFAULT NULL,
+  `business_days_only` tinyint(4) NOT NULL DEFAULT 0,
+  `symbol_limit` int(11) DEFAULT NULL,
+  `batch_size` int(11) DEFAULT NULL,
+  `updated_at` datetime NOT NULL DEFAULT current_timestamp(),
+  `updated_by` varchar(50) DEFAULT NULL,
+  PRIMARY KEY (`task_name`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ADMIN05B (Data Sync Management) — job engine, lịch, nguồn, worker, chất lượng.
+CREATE TABLE IF NOT EXISTS `sync_jobs` (
+  `id` bigint(20) NOT NULL AUTO_INCREMENT,
+  `job_type` varchar(40) NOT NULL,
+  `source_code` varchar(40) NOT NULL,
+  `status` varchar(20) NOT NULL DEFAULT 'PENDING',
+  `scope_type` varchar(16) NOT NULL DEFAULT 'all',
+  `scope_value` varchar(255) DEFAULT NULL,
+  `params` longtext DEFAULT NULL,
+  `active_dedupe_key` varchar(191) DEFAULT NULL,
+  `priority` int(11) NOT NULL DEFAULT 100,
+  `created_by` bigint(20) DEFAULT NULL,
+  `created_by_username` varchar(50) DEFAULT NULL,
+  `schedule_id` bigint(20) DEFAULT NULL,
+  `parent_job_id` bigint(20) DEFAULT NULL,
+  `total_items` int(11) NOT NULL DEFAULT 0,
+  `processed_items` int(11) NOT NULL DEFAULT 0,
+  `success_items` int(11) NOT NULL DEFAULT 0,
+  `failed_items` int(11) NOT NULL DEFAULT 0,
+  `skipped_items` int(11) NOT NULL DEFAULT 0,
+  `records_updated` int(11) NOT NULL DEFAULT 0,
+  `progress_percent` decimal(5,2) NOT NULL DEFAULT 0.00,
+  `progress_message` varchar(255) DEFAULT NULL,
+  `checkpoint` longtext DEFAULT NULL,
+  `retry_count` int(11) NOT NULL DEFAULT 0,
+  `max_retries` int(11) NOT NULL DEFAULT 2,
+  `worker_id` varchar(64) DEFAULT NULL,
+  `lease_token` varchar(64) DEFAULT NULL,
+  `lease_expires_at` datetime DEFAULT NULL,
+  `heartbeat_at` datetime DEFAULT NULL,
+  `cancel_requested` tinyint(4) NOT NULL DEFAULT 0,
+  `error_message` varchar(500) DEFAULT NULL,
+  `created_at` datetime NOT NULL DEFAULT current_timestamp(),
+  `started_at` datetime DEFAULT NULL,
+  `finished_at` datetime DEFAULT NULL,
+  `updated_at` datetime DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_sync_jobs_active_dedupe` (`active_dedupe_key`),
+  KEY `idx_sync_jobs_status_priority` (`status`, `priority`, `id`),
+  KEY `idx_sync_jobs_type_created` (`job_type`, `created_at`),
+  KEY `idx_sync_jobs_status_heartbeat` (`status`, `heartbeat_at`),
+  KEY `idx_sync_jobs_schedule` (`schedule_id`, `id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `sync_job_items` (
+  `id` bigint(20) NOT NULL AUTO_INCREMENT,
+  `job_id` bigint(20) NOT NULL,
+  `item_key` varchar(64) NOT NULL,
+  `symbol` varchar(20) DEFAULT NULL,
+  `status` varchar(16) NOT NULL DEFAULT 'PENDING',
+  `attempts` int(11) NOT NULL DEFAULT 0,
+  `records_updated` int(11) NOT NULL DEFAULT 0,
+  `source_code` varchar(40) DEFAULT NULL,
+  `message` varchar(255) DEFAULT NULL,
+  `error_detail` varchar(1000) DEFAULT NULL,
+  `started_at` datetime DEFAULT NULL,
+  `finished_at` datetime DEFAULT NULL,
+  `last_heartbeat_at` datetime DEFAULT NULL,
+  `created_at` datetime NOT NULL DEFAULT current_timestamp(),
+  `updated_at` datetime DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_sync_job_items_job_key` (`job_id`, `item_key`),
+  KEY `idx_sync_job_items_job_status` (`job_id`, `status`),
+  KEY `idx_sync_job_items_symbol` (`symbol`),
+  CONSTRAINT `fk_sync_job_items_job` FOREIGN KEY (`job_id`) REFERENCES `sync_jobs` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `sync_job_logs` (
+  `id` bigint(20) NOT NULL AUTO_INCREMENT,
+  `job_id` bigint(20) NOT NULL,
+  `level` varchar(10) NOT NULL DEFAULT 'INFO',
+  `message` varchar(500) NOT NULL,
+  `detail` varchar(1000) DEFAULT NULL,
+  `created_at` datetime NOT NULL DEFAULT current_timestamp(),
+  PRIMARY KEY (`id`),
+  KEY `idx_sync_job_logs_job` (`job_id`, `id`),
+  KEY `idx_sync_job_logs_created` (`created_at`),
+  CONSTRAINT `fk_sync_job_logs_job` FOREIGN KEY (`job_id`) REFERENCES `sync_jobs` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `sync_schedules` (
+  `id` bigint(20) NOT NULL AUTO_INCREMENT,
+  `name` varchar(100) NOT NULL,
+  `job_type` varchar(40) NOT NULL,
+  `source_code` varchar(40) NOT NULL,
+  `scope_type` varchar(16) NOT NULL DEFAULT 'all',
+  `scope_value` varchar(255) DEFAULT NULL,
+  `params` longtext DEFAULT NULL,
+  `cron_expression` varchar(64) NOT NULL,
+  `timezone` varchar(64) NOT NULL DEFAULT 'Asia/Ho_Chi_Minh',
+  `enabled` tinyint(4) NOT NULL DEFAULT 1,
+  `priority` int(11) NOT NULL DEFAULT 100,
+  `last_run_at` datetime DEFAULT NULL,
+  `last_job_id` bigint(20) DEFAULT NULL,
+  `last_status` varchar(20) DEFAULT NULL,
+  `last_error` varchar(255) DEFAULT NULL,
+  `next_run_at` datetime DEFAULT NULL,
+  `created_by` bigint(20) DEFAULT NULL,
+  `created_by_username` varchar(50) DEFAULT NULL,
+  `created_at` datetime NOT NULL DEFAULT current_timestamp(),
+  `updated_at` datetime DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_sync_schedules_due` (`enabled`, `next_run_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `data_sources` (
+  `id` bigint(20) NOT NULL AUTO_INCREMENT,
+  `code` varchar(40) NOT NULL,
+  `name` varchar(100) NOT NULL,
+  `status` varchar(20) NOT NULL DEFAULT 'NOT_CONFIGURED',
+  `enabled` tinyint(4) NOT NULL DEFAULT 0,
+  `priority` int(11) NOT NULL DEFAULT 100,
+  `rate_limit_per_minute` int(11) NOT NULL DEFAULT 60,
+  `timeout_seconds` int(11) NOT NULL DEFAULT 15,
+  `retry_count` int(11) NOT NULL DEFAULT 2,
+  `delay_ms` int(11) NOT NULL DEFAULT 200,
+  `credential_env` varchar(64) DEFAULT NULL,
+  `notes` varchar(255) DEFAULT NULL,
+  `last_checked_at` datetime DEFAULT NULL,
+  `last_success_at` datetime DEFAULT NULL,
+  `last_error_at` datetime DEFAULT NULL,
+  `last_error` varchar(255) DEFAULT NULL,
+  `last_test_status` varchar(20) DEFAULT NULL,
+  `response_time_ms` int(11) DEFAULT NULL,
+  `total_requests` bigint(20) NOT NULL DEFAULT 0,
+  `failed_requests` bigint(20) NOT NULL DEFAULT 0,
+  `created_at` datetime NOT NULL DEFAULT current_timestamp(),
+  `updated_at` datetime DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_data_sources_code` (`code`),
+  KEY `idx_data_sources_status` (`enabled`, `priority`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `data_source_capabilities` (
+  `id` bigint(20) NOT NULL AUTO_INCREMENT,
+  `source_id` bigint(20) NOT NULL,
+  `capability` varchar(40) NOT NULL,
+  `supported` tinyint(4) NOT NULL DEFAULT 0,
+  `status` varchar(20) NOT NULL DEFAULT 'NOT_IMPLEMENTED',
+  `notes` varchar(255) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_data_source_capabilities` (`source_id`, `capability`),
+  KEY `idx_dsc_capability` (`capability`, `supported`),
+  CONSTRAINT `fk_dsc_source` FOREIGN KEY (`source_id`) REFERENCES `data_sources` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `data_source_priorities` (
+  `id` bigint(20) NOT NULL AUTO_INCREMENT,
+  `capability` varchar(40) NOT NULL,
+  `source_id` bigint(20) NOT NULL,
+  `priority` int(11) NOT NULL DEFAULT 100,
+  `is_fallback` tinyint(4) NOT NULL DEFAULT 0,
+  `enabled` tinyint(4) NOT NULL DEFAULT 1,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_data_source_priorities` (`capability`, `source_id`),
+  KEY `idx_dsp_capability_priority` (`capability`, `priority`),
+  CONSTRAINT `fk_dsp_source` FOREIGN KEY (`source_id`) REFERENCES `data_sources` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `sync_workers` (
+  `id` bigint(20) NOT NULL AUTO_INCREMENT,
+  `worker_id` varchar(64) NOT NULL,
+  `name` varchar(100) DEFAULT NULL,
+  `version` varchar(32) DEFAULT NULL,
+  `status` varchar(16) NOT NULL DEFAULT 'OFFLINE',
+  `enabled` tinyint(4) NOT NULL DEFAULT 1,
+  `hostname` varchar(128) DEFAULT NULL,
+  `transport` varchar(16) NOT NULL DEFAULT 'db',
+  `platform` varchar(32) DEFAULT NULL,
+  `capabilities` longtext DEFAULT NULL,
+  `max_concurrent_jobs` int(11) NOT NULL DEFAULT 1,
+  `current_job_id` bigint(20) DEFAULT NULL,
+  `last_heartbeat_at` datetime DEFAULT NULL,
+  `started_at` datetime DEFAULT NULL,
+  `last_error` varchar(255) DEFAULT NULL,
+  `last_error_at` datetime DEFAULT NULL,
+  `cpu_percent` decimal(6,2) DEFAULT NULL,
+  `memory_percent` decimal(6,2) DEFAULT NULL,
+  `mem_used_bytes` bigint(20) DEFAULT NULL,
+  `mem_total_bytes` bigint(20) DEFAULT NULL,
+  `disk_percent` decimal(6,2) DEFAULT NULL,
+  `disk_free_bytes` bigint(20) DEFAULT NULL,
+  `disk_total_bytes` bigint(20) DEFAULT NULL,
+  `load_avg_1m` decimal(8,2) DEFAULT NULL,
+  `outbox_pending` int(11) NOT NULL DEFAULT 0,
+  `outbox_bytes` bigint(20) NOT NULL DEFAULT 0,
+  `outbox_dead` int(11) NOT NULL DEFAULT 0,
+  `total_jobs` int(11) NOT NULL DEFAULT 0,
+  `success_jobs` int(11) NOT NULL DEFAULT 0,
+  `failed_jobs` int(11) NOT NULL DEFAULT 0,
+  `created_at` datetime NOT NULL DEFAULT current_timestamp(),
+  `updated_at` datetime DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_sync_workers_worker_id` (`worker_id`),
+  KEY `idx_sync_workers_status` (`status`, `last_heartbeat_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `data_quality_issues` (
+  `id` bigint(20) NOT NULL AUTO_INCREMENT,
+  `check_code` varchar(40) NOT NULL,
+  `severity` varchar(10) NOT NULL DEFAULT 'MEDIUM',
+  `symbol` varchar(20) DEFAULT NULL,
+  `source_code` varchar(40) DEFAULT NULL,
+  `message` varchar(500) NOT NULL,
+  `details` longtext DEFAULT NULL,
+  `fingerprint` varchar(64) NOT NULL,
+  `status` varchar(16) NOT NULL DEFAULT 'OPEN',
+  `check_run_id` varchar(64) DEFAULT NULL,
+  `detected_at` datetime NOT NULL DEFAULT current_timestamp(),
+  `last_seen_at` datetime DEFAULT NULL,
+  `resolved_at` datetime DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_data_quality_fingerprint` (`fingerprint`),
+  KEY `idx_dq_issues_status_severity` (`status`, `severity`),
+  KEY `idx_dq_issues_check` (`check_code`, `status`),
+  KEY `idx_dq_issues_symbol` (`symbol`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `sync_control_locks` (
+  `name` varchar(64) NOT NULL,
+  `owner` varchar(128) NOT NULL,
+  `acquired_at` datetime NOT NULL DEFAULT current_timestamp(),
+  `expires_at` datetime NOT NULL,
+  `notes` varchar(255) DEFAULT NULL,
+  PRIMARY KEY (`name`),
+  KEY `idx_sync_control_locks_expires` (`expires_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 SET FOREIGN_KEY_CHECKS=1;

@@ -108,6 +108,23 @@ def delete_user_account(db: Session, user: User) -> dict[str, int]:
 
         # 3) Thu hồi + xóa phiên đăng nhập (không để refresh token sống sót).
         if has("user_sessions"):
+            session_ids = [
+                int(row[0])
+                for row in db.execute(
+                    text("SELECT id FROM user_sessions WHERE user_id = :uid"),
+                    {"uid": user_id},
+                ).all()
+            ]
+            # Lịch sử token đã rotate cũng là dữ liệu phiên của user: xoá tường
+            # minh (không chỉ dựa vào FK ON DELETE CASCADE — SQLite/test schema
+            # không có cascade, và cần bảo đảm không sót hash token).
+            if session_ids and has("user_session_token_history"):
+                history_stmt = text(
+                    "DELETE FROM user_session_token_history WHERE session_id IN :ids"
+                ).bindparams(bindparam("ids", expanding=True))
+                counts["user_session_token_history"] = int(
+                    db.execute(history_stmt, {"ids": session_ids}).rowcount or 0
+                )
             counts["user_sessions"] = _delete(
                 db,
                 "DELETE FROM user_sessions WHERE user_id = :uid",

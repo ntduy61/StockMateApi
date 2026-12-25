@@ -11,7 +11,8 @@ Bảo mật:
 
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.responses import JSONResponse
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
@@ -23,17 +24,27 @@ from app.models.models import User
 from app.schemas.schemas import RegisterRequest
 from app.core.config import get_settings
 from app.core.rate_limit import get_client_ip, get_limiter, hash_identity
+from app.core.web_auth_cookies import (
+    clear_auth_cookies,
+    get_refresh_cookie,
+    is_allowed_origin,
+    is_valid_csrf,
+    set_auth_cookies,
+    wants_cookie_mode,
+    web_auth_payload,
+)
 from app.core.security import (
     password_hash,
     create_access_token,
-    decode_access_token,
     get_current_user,
     get_current_session_id,
+    session_id_from_bearer,
     verify_password,
 )
 from app.services.session_service import (
     SessionError,
     create_session,
+    find_session_by_refresh_token,
     revoke_all_sessions,
     revoke_by_refresh_token,
     revoke_session,
@@ -51,7 +62,10 @@ class ChangePasswordRequest(BaseModel):
 
 
 class RefreshRequest(BaseModel):
-    refresh_token: str = Field(min_length=1, max_length=512)
+    #: TASK 03 (WEB10): cho phép bỏ trống khi dùng cookie HttpOnly
+    #: (`X-SM-Auth-Mode: cookie`). Android/Website cũ vẫn gửi như trước; thiếu
+    #: token ở chế độ thường ⇒ 422 như cũ (kiểm tra thủ công trong endpoint).
+    refresh_token: str | None = Field(default=None, min_length=1, max_length=512)
 
 
 class LogoutRequest(BaseModel):
@@ -75,6 +89,26 @@ def _too_many(retry_after: int) -> HTTPException:
         detail="Quá nhiều yêu cầu. Vui lòng thử lại sau.",
         headers={"Retry-After": str(max(retry_after, 1))},
     )
+
+
+def _auth_error(
+    request: Request,
+    status_code: int,
+    detail: str,
+    *,
+    clear_cookies: bool = False,
+) -> JSONResponse:
+    """Response lỗi auth có thể kèm ``Set-Cookie`` xoá cookie.
+
+    FastAPI **bỏ** header/cookie gắn trên ``Response`` được inject khi raise
+    ``HTTPException`` (exception handler tạo response mới) ⇒ với các nhánh cần
+    xoá cookie hết hạn/thu hồi, phải trả ``JSONResponse`` trực tiếp để
+    ``Set-Cookie`` thực sự đến trình duyệt.
+    """
+    response = JSONResponse(status_code=status_code, content={"detail": detail})
+    if clear_cookies:
+        clear_auth_cookies(request, response)
+    return response
 
 
 def _enforce_request_limit(request: Request, scope: str) -> None:
@@ -162,6 +196,7 @@ def register(
 @router.post("/api/auth/login")
 def login(
     request: Request,
+    response: Response,
     form: OAuth2PasswordRequestForm = Depends(),
     db: Session = Depends(get_db),
 ):
@@ -218,6 +253,20 @@ def login(
     payload = _issue_tokens(user, session.id)
     payload["refresh_token"] = refresh_token
     payload["refresh_expires_in"] = settings.REFRESH_TOKEN_EXPIRE_DAYS * 86400
+
+    # TASK 03 (WEB10): client yêu cầu chế độ cookie (Website bản mới) ⇒ phát hành
+    # refresh token trong cookie HttpOnly và KHÔNG trả trong JSON.
+    # Android / Website cũ không gửi header ⇒ response giữ nguyên 100%.
+    if wants_cookie_mode(request):
+        set_auth_cookies(
+            request,
+            response,
+            refresh_token,
+            settings.REFRESH_TOKEN_EXPIRE_DAYS * 86400,
+        )
+        payload.pop("refresh_token", None)
+        payload["web_auth"] = web_auth_payload()
+
     return payload
 
 
@@ -305,70 +354,158 @@ def change_password(
 @router.post("/api/auth/refresh")
 def refresh_tokens(
     request: Request,
-    data: RefreshRequest,
+    response: Response,
+    data: RefreshRequest | None = None,
     db: Session = Depends(get_db),
 ):
-    """Xoay vòng access + refresh token. Token cũ bị vô hiệu (rotation)."""
+    """Xoay vòng access + refresh token. Token cũ bị vô hiệu (rotation).
+
+    Hai cách gửi (tương thích hai chiều):
+
+    1. **Body `{refresh_token}`** (Android + Website cũ): hành vi y như trước,
+       response vẫn chứa `refresh_token` mới.
+    2. **Cookie HttpOnly `sm_refresh`** (Website bản mới — gửi header
+       `X-SM-Auth-Mode: cookie`, body rỗng): bắt buộc Origin hợp lệ + CSRF
+       double-submit gắn phiên (`X-CSRF-Token` == cookie `sm_csrf` ==
+       HMAC(refresh token)), response **không** chứa `refresh_token` (chỉ set
+       cookie mới). Mọi 401 ở nhánh cookie đều gửi ``Set-Cookie`` xoá cookie.
+    """
     _enforce_request_limit(request, "refresh")
+    settings = get_settings()
+    cookie_mode = wants_cookie_mode(request)
+
+    body_token = data.refresh_token if data else None
+    using_cookie = False
+    if body_token:
+        refresh_value = body_token
+    elif cookie_mode:
+        refresh_value = get_refresh_cookie(request)
+        using_cookie = True
+        if not is_allowed_origin(request):
+            return _auth_error(request, 403, "Origin không được phép")
+        if not refresh_value:
+            # Không có cookie phiên ⇒ 401 kèm Set-Cookie xoá cookie CSRF còn sót.
+            return _auth_error(
+                request, 401, "Phiên đăng nhập không hợp lệ", clear_cookies=True
+            )
+        if not is_valid_csrf(request, refresh_value):
+            return _auth_error(request, 403, "CSRF token không hợp lệ")
+    else:
+        raise HTTPException(
+            status_code=422,
+            detail=[
+                {
+                    "loc": ["body", "refresh_token"],
+                    "msg": "Field required",
+                    "type": "missing",
+                }
+            ],
+        )
 
     try:
         session, new_refresh = rotate_refresh_token(
             db,
-            data.refresh_token,
+            refresh_value,
             device_name=request.headers.get("x-device-name"),
             user_agent=request.headers.get("user-agent"),
             ip_address=get_client_ip(request),
         )
     except SessionError as exc:
+        if using_cookie:
+            # Cookie hỏng/hết hạn/bị thu hồi ⇒ 401 **thực sự** kèm Set-Cookie xoá
+            # cookie (trả JSONResponse trực tiếp; raise HTTPException sẽ mất cookie).
+            return _auth_error(request, 401, exc.message, clear_cookies=True)
         raise HTTPException(status_code=401, detail=exc.message)
 
     user = db.get(User, session.user_id)
     if user is None or not user.is_active:
         revoke_session(db, session.id, reason="user_inactive")
+        if using_cookie:
+            return _auth_error(
+                request, 401, "Phiên đăng nhập không hợp lệ", clear_cookies=True
+            )
         raise HTTPException(status_code=401, detail="Phiên đăng nhập không hợp lệ")
 
     payload = _issue_tokens(user, session.id)
     payload["refresh_token"] = new_refresh
-    settings = get_settings()
     payload["refresh_expires_in"] = settings.REFRESH_TOKEN_EXPIRE_DAYS * 86400
+
+    if cookie_mode and using_cookie:
+        # Xoay cookie (rotation vẫn giữ nguyên phía server).
+        set_auth_cookies(
+            request,
+            response,
+            new_refresh,
+            settings.REFRESH_TOKEN_EXPIRE_DAYS * 86400,
+        )
+        # Chỉ bỏ refresh_token khỏi JSON khi KHÔNG gửi token trong body
+        # (Android/Website cũ vẫn nhận token trong body như trước).
+        if using_cookie:
+            payload.pop("refresh_token", None)
+        payload["web_auth"] = web_auth_payload()
+
     return payload
 
 
 def _session_id_from_bearer(request: Request) -> int | None:
-    """Đọc ``sid`` từ Authorization header (bỏ qua mọi lỗi)."""
-    header = request.headers.get("authorization")
-    if not header or not header.lower().startswith("bearer "):
-        return None
-    token = header.split(" ", 1)[1].strip()
-    try:
-        payload = decode_access_token(token)
-    except Exception:
-        return None
-    sid = payload.get("sid")
-    try:
-        return int(sid) if sid is not None else None
-    except (ValueError, TypeError):
-        return None
+    """Đọc ``sid`` từ Authorization header (bỏ qua mọi lỗi).
+
+    Ủy quyền cho ``app.core.security.session_id_from_bearer`` (dùng chung với
+    ``/api/auth/admin/logout`` — ADMIN02) để hai luồng logout nhất quán.
+    """
+    return session_id_from_bearer(request)
 
 
 @router.post("/api/auth/logout")
 def logout(
     request: Request,
+    response: Response,
     data: LogoutRequest | None = None,
     db: Session = Depends(get_db),
 ):
-    """Thu hồi phiên HIỆN TẠI. Idempotent — luôn 200 nếu request hợp lệ."""
-    revoked = False
+    """Thu hồi phiên HIỆN TẠI. Idempotent — luôn 200 nếu request hợp lệ.
 
+    Hỗ trợ chế độ cookie (Website bản mới):
+
+    - **Có Bearer**: chỉ thu hồi phiên của ``sid`` trong access token (và token
+      body nếu gửi kèm). **Không** dùng cookie dùng chung để thu hồi phiên của
+      tài khoản khác đang đăng nhập ở tab khác; cookie chỉ bị xoá khi nó thuộc
+      đúng phiên đang logout.
+    - **Không Bearer + cookie mode**: thu hồi theo cookie ``sm_refresh`` (bắt buộc
+      Origin hợp lệ + CSRF gắn phiên) và xoá cookie.
+    """
+    revoked = False
+    cookie_mode = wants_cookie_mode(request)
+    cookie_token = get_refresh_cookie(request)
     sid = _session_id_from_bearer(request)
+
+    if cookie_mode and not is_allowed_origin(request):
+        return _auth_error(request, 403, "Origin không được phép")
+
     if sid is not None:
         revoked = revoke_session(db, sid, reason="logout") or revoked
 
-    refresh_token = data.refresh_token if data else None
-    if refresh_token:
+    body_token = data.refresh_token if data else None
+    if body_token:
+        revoked = revoke_by_refresh_token(db, body_token, reason="logout") or revoked
+    elif sid is None and cookie_mode and cookie_token:
+        if not is_valid_csrf(request, cookie_token):
+            return _auth_error(request, 403, "CSRF token không hợp lệ")
         revoked = (
-            revoke_by_refresh_token(db, refresh_token, reason="logout") or revoked
+            revoke_by_refresh_token(db, cookie_token, reason="logout") or revoked
         )
+
+    clear_cookies = False
+    if sid is None:
+        # Nhánh cookie thuần (không có Bearer): kết thúc phiên cookie hiện tại.
+        clear_cookies = cookie_mode or bool(cookie_token)
+    elif cookie_token:
+        # Có Bearer: chỉ xoá cookie nếu cookie thuộc đúng phiên vừa thu hồi.
+        cookie_session = find_session_by_refresh_token(db, cookie_token)
+        if cookie_session is not None and int(cookie_session.id) == int(sid):
+            clear_cookies = True
+    if clear_cookies:
+        clear_auth_cookies(request, response)
 
     return {
         "message": "Đăng xuất thành công",
@@ -378,11 +515,23 @@ def logout(
 
 @router.post("/api/auth/logout-all")
 def logout_all(
+    request: Request,
+    response: Response,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     """Thu hồi TOÀN BỘ phiên của người dùng (mọi thiết bị)."""
     count = revoke_all_sessions(db, current_user.id, reason="logout_all")
+    cookie_token = get_refresh_cookie(request)
+    cookie_session = (
+        find_session_by_refresh_token(db, cookie_token) if cookie_token else None
+    )
+    # Chỉ xoá cookie khi cookie thuộc chính tài khoản đang logout-all (hoặc cookie
+    # không còn gắn phiên nào). Cookie của tài khoản khác trong cùng trình duyệt
+    # không bị xoá.
+    if cookie_session is None or int(cookie_session.user_id) == int(current_user.id):
+        if wants_cookie_mode(request) or cookie_token:
+            clear_auth_cookies(request, response)
     return {
         "message": "Đã đăng xuất khỏi tất cả thiết bị",
         "revoked_sessions": count,
@@ -392,6 +541,7 @@ def logout_all(
 @router.delete("/api/auth/me")
 def delete_my_account(
     request: Request,
+    response: Response,
     data: DeleteAccountRequest,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -405,6 +555,14 @@ def delete_my_account(
             detail="Mật khẩu không chính xác",
         )
 
+    # Xác định cookie thuộc phiên nào TRƯỚC khi xoá user_sessions.
+    deleted_user_id = int(current_user.id)
+    cookie_token = get_refresh_cookie(request)
+    cookie_session = (
+        find_session_by_refresh_token(db, cookie_token) if cookie_token else None
+    )
+    cookie_owner_id = int(cookie_session.user_id) if cookie_session is not None else None
+
     try:
         counts = delete_user_account(db, current_user)
     except Exception:
@@ -412,6 +570,13 @@ def delete_my_account(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Không thể xóa tài khoản. Vui lòng thử lại sau.",
         )
+
+    # Tài khoản đã bị xoá (kèm user_sessions) ⇒ xoá cookie phiên trên máy nếu
+    # cookie thuộc tài khoản vừa xoá (hoặc không còn gắn phiên hợp lệ). Cookie
+    # của tài khoản khác trong cùng trình duyệt được giữ nguyên.
+    if cookie_owner_id is None or cookie_owner_id == deleted_user_id:
+        if wants_cookie_mode(request) or cookie_token:
+            clear_auth_cookies(request, response)
 
     return {
         "message": "Tài khoản đã được xóa vĩnh viễn",

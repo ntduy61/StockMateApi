@@ -1,16 +1,19 @@
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.db.database import get_db
 from app.models.models import User
-from app.core.security import get_current_user
+from app.core.rate_limit import get_client_ip
+from app.core.security import get_current_user, require_admin
 from app.schemas.schemas import NotificationSettingsUpdate
 import logging
 from pydantic import BaseModel, Field
 
 from app.scripts.check_price_alerts import send_expo_push
+from app.services.admin_audit import ACTION_NOTIFICATION_BROADCAST, record_admin_audit
+from app.services.admin_common import AdminActionError, audited_transaction
 
 router = APIRouter()
 
@@ -20,25 +23,6 @@ logger = logging.getLogger(__name__)
 class BroadcastNotificationRequest(BaseModel):
     title: str = Field(..., min_length=1, max_length=255)
     message: str = Field(..., min_length=1, max_length=1000)
-
-
-def check_admin_permission(user: User):
-    """
-    Cần đối chiếu với trường phân quyền thực tế trong User model.
-    """
-
-    is_admin = (
-        getattr(user, "is_admin", False)
-        or getattr(user, "is_superuser", False)
-    )
-
-    role = str(getattr(user, "role", "") or "").lower()
-
-    if not is_admin and role not in ("admin", "superadmin"):
-        raise HTTPException(
-            status_code=403,
-            detail="Bạn không có quyền gửi thông báo hệ thống",
-        )
 
 def notification_dict(row):
     return {
@@ -291,11 +275,16 @@ def update_notification_settings(
 @router.post("/api/admin/notifications/broadcast")
 def broadcast_system_notification(
     payload: BroadcastNotificationRequest,
+    request: Request,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    admin: User = Depends(require_admin),
 ):
-    check_admin_permission(current_user)
+    """Gửi thông báo hệ thống tới người dùng đã bật ``system_notification``.
 
+    ADMIN04 / TASK 06: dùng ``Depends(require_admin)`` (thống nhất RBAC — thay
+    ``check_admin_permission`` viết tay) và **ghi audit bắt buộc cùng transaction**
+    (audit lỗi ⇒ rollback toàn bộ thông báo vừa tạo + trả 503).
+    """
     title = payload.title.strip()
     message = payload.message.strip()
 
@@ -365,8 +354,28 @@ def broadcast_system_notification(
                 "notification_id": result.lastrowid,
             })
 
-        # Lưu thông báo trước khi gửi Push.
-        db.commit()
+        # Lưu thông báo + audit bắt buộc cùng transaction trước khi gửi Push
+        # (ADMIN04 / TASK 06): audit lỗi ⇒ rollback + 503, không gửi push.
+        try:
+            with audited_transaction(db):
+                record_admin_audit(
+                    db,
+                    admin=admin,
+                    action=ACTION_NOTIFICATION_BROADCAST,
+                    target_username=None,
+                    metadata={
+                        "total_users": len(notification_items),
+                        "title": title,
+                        "notification_ids": [
+                            item["notification_id"] for item in notification_items
+                        ],
+                    },
+                    ip_address=get_client_ip(request),
+                    commit=False,
+                )
+                db.commit()
+        except AdminActionError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail)
 
         total_success = 0
         total_failed = 0
@@ -456,6 +465,9 @@ def broadcast_system_notification(
             "push_failed": total_failed,
         }
 
+    except HTTPException:
+        # Lỗi nghiệp vụ đã được chuẩn hoá (vd 503 do không ghi được audit) ⇒ giữ nguyên.
+        raise
     except Exception:
         db.rollback()
 

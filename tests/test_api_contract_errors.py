@@ -265,8 +265,17 @@ def test_financial_indicators_unknown_symbol_returns_404(seeded_stocks):
     assert response.json()["detail"] == "Không tìm thấy cổ phiếu"
 
 
-def test_financial_indicators_internal_error_returns_500_generic(seeded_stocks):
+def test_financial_indicators_internal_error_returns_500_generic(seeded_stocks, client):
     # Bảng `stockmate.financial_metric_definitions` không có trên SQLite ⇒ lỗi hệ thống.
+    # Từ ADMIN03 `tests/db_factory.py` đã tạo bảng này ⇒ xoá ngay trong test để tái hiện
+    # đúng kịch bản "thiếu bảng" (không đổi hành vi endpoint).
+    _, factory = client
+    db = factory()
+    try:
+        db.execute(text("DROP TABLE financial_metric_definitions"))
+        db.commit()
+    finally:
+        db.close()
     response = seeded_stocks.get("/api/stocks/AAA/financial_indicators")
     assert response.status_code == 500
     body = response.json()

@@ -81,6 +81,17 @@ $env:ACCESS_TOKEN_EXPIRE_MINUTES = '30'
 $env:REFRESH_TOKEN_EXPIRE_DAYS = '30'
 $env:ALLOW_LEGACY_TOKENS = 'true'
 
+# --- Web HttpOnly refresh cookie (TASK 03 — WEB10) ---------------------------
+# Mặc định: APP_ENV=development ⇒ cookie TỰ BẬT (không cần cấu hình).
+# Muốn tắt tạm để kiểm thử chế độ cũ (sessionStorage): đặt trong shell
+#   $env:WEB_AUTH_COOKIE_ENABLED='false'   hoặc  STOCKMATE_WEB_AUTH_COOKIE_ENABLED=false (.env.local)
+$webCookie = Get-Setting 'STOCKMATE_WEB_AUTH_COOKIE_ENABLED'
+if ($webCookie) {
+    $env:WEB_AUTH_COOKIE_ENABLED = $webCookie
+} elseif (-not $env:WEB_AUTH_COOKIE_ENABLED) {
+    $env:WEB_AUTH_COOKIE_ENABLED = ''
+}
+
 $python = Join-Path $apiRoot '.venv\Scripts\python.exe'
 if (-not (Test-Path -LiteralPath $python)) { $python = 'python' }
 

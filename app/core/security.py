@@ -2,7 +2,7 @@ import jwt
 from datetime import datetime, timedelta, timezone
 
 from pwdlib import PasswordHash
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.orm import Session
 
@@ -69,6 +69,22 @@ def create_access_token(
 def decode_access_token(token: str) -> dict:
     """Decode + verify chữ ký/hạn. Raise ``jwt.InvalidTokenError`` nếu sai."""
     return jwt.decode(token, JWT_SECRET_KEY, algorithms=[JWT_ALGORITHM])
+
+
+def decode_access_token_hint(token: str) -> dict:
+    """Decode **chỉ để đọc ``sid``** (bỏ kiểm tra ``exp``) — dùng cho logout.
+
+    Logout phải thu hồi đúng phiên mà access token (kể cả vừa hết hạn nhưng chữ
+    ký hợp lệ) đại diện, thay vì rơi về cookie phiên dùng chung của trình duyệt
+    (có thể thuộc tài khoản khác đang đăng nhập ở tab khác). Không dùng hàm này
+    để xác thực request thường.
+    """
+    return jwt.decode(
+        token,
+        JWT_SECRET_KEY,
+        algorithms=[JWT_ALGORITHM],
+        options={"verify_exp": False},
+    )
 
 
 def _unauthorized(detail: str = "Token không hợp lệ hoặc đã hết hạn") -> HTTPException:
@@ -170,4 +186,34 @@ def require_admin(user: User = Depends(get_current_user)):
             detail="Bạn không có quyền thực hiện thao tác này",
         )
     return user
+
+
+def session_id_from_bearer(request: Request) -> int | None:
+    """Đọc ``sid`` từ Authorization header (bỏ qua mọi lỗi).
+
+    Chấp nhận access token đã hết hạn ``exp`` nhưng chữ ký hợp lệ: logout phải
+    thu hồi đúng phiên mà tab đang giữ, không được rơi về cookie dùng chung của
+    trình duyệt (có thể thuộc tài khoản khác ở tab khác).
+
+    Dùng chung cho ``POST /api/auth/logout`` (Website/Android) và
+    ``POST /api/auth/admin/logout`` (Admin — ADMIN02).
+    """
+    header = request.headers.get("authorization")
+    if not header or not header.lower().startswith("bearer "):
+        return None
+    token = header.split(" ", 1)[1].strip()
+    try:
+        payload = decode_access_token_hint(token)
+    except Exception:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    typ = payload.get("typ")
+    if typ is not None and typ != TOKEN_TYPE_ACCESS:
+        return None
+    sid = payload.get("sid")
+    try:
+        return int(sid) if sid is not None else None
+    except (ValueError, TypeError):
+        return None
 

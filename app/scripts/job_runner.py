@@ -101,6 +101,18 @@ def _job_news_notifications():
     return run_news_notifications()
 
 
+def _job_process_news_queue():
+    """ADMIN05A: xử lý hàng đợi thông báo bền vững + dọn dòng cũ."""
+    from app.services.news_notify_queue import (
+        process_news_notify_queue,
+        prune_news_notify_queue,
+    )
+
+    result = process_news_notify_queue(limit=50)
+    result["pruned"] = prune_news_notify_queue()
+    return result
+
+
 def _job_retry_push():
     from app.scripts.check_price_alerts import retry_pending_pushes
 
@@ -140,6 +152,18 @@ def _job_cleanup_sessions(dry_run: bool = False):
     return outcome
 
 
+def _job_collector_retention():
+    """ADMIN05B: retention cho bảng vận hành collector (không chạm dữ liệu nghiệp vụ)."""
+    from app.db.database import SessionLocal
+    from app.services.collector_service import prune_collector_operations
+
+    db = SessionLocal()
+    try:
+        return prune_collector_operations(db)
+    finally:
+        db.close()
+
+
 JOBS: dict[str, Callable[..., object]] = {
     "sync_stocks": _job_sync_stocks,
     "sync_prices": _job_sync_prices,
@@ -151,11 +175,13 @@ JOBS: dict[str, Callable[..., object]] = {
     "price_alerts": _job_price_alerts,
     "price_alerts_watchlist": _job_price_alerts_watchlist,
     "news_notifications": _job_news_notifications,
+    "process_news_queue": _job_process_news_queue,
     "retry_push": _job_retry_push,
     "retry_news_notifications": _job_retry_news_notifications,
     "push_receipts": _job_push_receipts,
     "cleanup_news_logs": _job_cleanup_news_logs,
     "cleanup_sessions": _job_cleanup_sessions,
+    "collector_retention": _job_collector_retention,
 }
 
 SUPPORTS_DRY_RUN = {"cleanup_sessions"}

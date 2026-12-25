@@ -36,6 +36,8 @@ DENY_PREFIXES = (
     "/api/sync-logs",
     "/api/health",
     "/api/store",
+    # ADMIN05A — endpoint collector luôn xác thực HMAC, không cache công khai.
+    "/api/collector",
 )
 
 

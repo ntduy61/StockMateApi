@@ -89,11 +89,13 @@ def test_production_disables_debug_docs_and_localhost_cors():
     assert all("localhost" not in origin for origin in settings.cors_origins)
     # Phase 06 (WEB00): allowlist production gồm domain cũ (duyverse.com) và domain
     # chính thức của Website StockMate 2.0 (stockmate.io.vn). Không wildcard.
+    # ADMIN01: thêm trang quản trị admin.stockmate.io.vn.
     assert settings.cors_origins == [
         "https://duyverse.com",
         "https://www.duyverse.com",
         "https://stockmate.io.vn",
         "https://www.stockmate.io.vn",
+        "https://admin.stockmate.io.vn",
     ]
 
 
@@ -107,6 +109,25 @@ def test_development_cors_allowlist_includes_web_dev_ports_and_new_domain():
     assert "https://www.stockmate.io.vn" in origins
     # Không xoá origin cũ khi chưa xác nhận ngừng sử dụng.
     assert "https://duyverse.com" in origins
+
+
+def test_admin01_cors_allowlist_includes_admin_site_and_dev_port():
+    """ADMIN01: cổng dev riêng (5174) + domain quản trị, không đụng origin cũ."""
+    dev_origins = build(APP_ENV="development").cors_origins
+    assert "http://localhost:5174" in dev_origins
+    assert "http://127.0.0.1:5174" in dev_origins
+    assert "https://admin.stockmate.io.vn" in dev_origins
+
+    prod_origins = build(APP_ENV="production").cors_origins
+    assert "https://admin.stockmate.io.vn" in prod_origins
+    assert "https://stockmate.io.vn" in prod_origins
+    assert "http://localhost:5174" not in prod_origins
+
+
+def test_admin_dashboard_count_ttl_default_is_bounded():
+    settings = build()
+    assert settings.ADMIN_DASHBOARD_COUNT_TTL_SECONDS == 60
+    assert build(ADMIN_DASHBOARD_COUNT_TTL_SECONDS=0).ADMIN_DASHBOARD_COUNT_TTL_SECONDS == 0
 
 
 def test_cors_allowlist_never_uses_wildcard():
@@ -159,3 +180,52 @@ def test_safe_summary_never_contains_secrets():
     serialized = repr(summary)
     assert "super-secret-db-pass" not in serialized
     assert GOOD_SECRET not in serialized
+
+
+# ------------------------------------------------- ADMIN02: cookie quản trị riêng
+def test_admin_auth_cookie_defaults_are_enabled_in_every_environment():
+    """Cookie HttpOnly quản trị bật mặc định (kể cả production) — tách khỏi Website."""
+    for env in ("development", "testing", "production"):
+        settings = build(APP_ENV=env)
+        assert settings.admin_auth_cookie_enabled is True
+        assert settings.ADMIN_AUTH_COOKIE_NAME == "sm_admin_refresh"
+        assert settings.ADMIN_CSRF_COOKIE_NAME == "sm_admin_csrf"
+        assert settings.ADMIN_CSRF_HEADER_NAME == "X-SM-Admin-CSRF"
+        assert settings.ADMIN_AUTH_COOKIE_PATH == "/api/auth/admin"
+        # Không trùng tên cookie/header với Website.
+        assert settings.ADMIN_AUTH_COOKIE_NAME != settings.WEB_AUTH_COOKIE_NAME
+        assert settings.ADMIN_CSRF_COOKIE_NAME != settings.WEB_CSRF_COOKIE_NAME
+        assert settings.ADMIN_CSRF_HEADER_NAME != settings.WEB_CSRF_HEADER_NAME
+
+
+def test_admin_auth_cookie_can_be_disabled_explicitly():
+    assert build(ADMIN_AUTH_COOKIE_ENABLED="false").admin_auth_cookie_enabled is False
+    assert build(ADMIN_AUTH_COOKIE_ENABLED="").admin_auth_cookie_enabled is True
+
+
+def test_admin_auth_cookie_path_must_be_under_admin_auth():
+    with pytest.raises(ValidationError):
+        build(ADMIN_AUTH_COOKIE_PATH="/")
+    with pytest.raises(ValidationError):
+        build(ADMIN_AUTH_COOKIE_PATH="/api/auth")
+    assert build(ADMIN_AUTH_COOKIE_PATH="/api/auth/admin/").ADMIN_AUTH_COOKIE_PATH == (
+        "/api/auth/admin"
+    )
+
+
+def test_admin_auth_cookie_domain_validation():
+    assert build(ADMIN_AUTH_COOKIE_DOMAIN=".stockmate.io.vn").ADMIN_AUTH_COOKIE_DOMAIN == (
+        ".stockmate.io.vn"
+    )
+    assert build(ADMIN_AUTH_COOKIE_DOMAIN="").ADMIN_AUTH_COOKIE_DOMAIN == ""
+    with pytest.raises(ValidationError):
+        build(ADMIN_AUTH_COOKIE_DOMAIN="https://admin.stockmate.io.vn")
+    with pytest.raises(ValidationError):
+        build(ADMIN_AUTH_COOKIE_DOMAIN="127.0.0.1")
+
+
+def test_admin_cookie_settings_in_safe_summary():
+    summary = build().safe_summary()
+    assert summary["ADMIN_AUTH_COOKIE_ENABLED"] is True
+    assert summary["ADMIN_AUTH_COOKIE_NAME"] == "sm_admin_refresh"
+    assert summary["ADMIN_CSRF_HEADER_NAME"] == "X-SM-Admin-CSRF"

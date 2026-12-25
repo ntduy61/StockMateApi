@@ -6,6 +6,7 @@ from app.core.cache_middleware import PublicCacheMiddleware
 from app.core.config import get_settings
 from app.core.errors import RequestIDMiddleware, install_exception_handlers
 from app.core.logging_config import configure_logging
+from app.core.security_headers import SecurityHeadersMiddleware
 
 settings = get_settings()
 
@@ -37,9 +38,12 @@ app = FastAPI(
 )
 
 # Thứ tự middleware (thêm sau = ngoài cùng):
-#   CORS (ngoài cùng) → RequestID → PublicCache → route.
+#   CORS (ngoài cùng) → RequestID → SecurityHeaders → PublicCache → route.
 # CORS ngoài cùng để response cache hit vẫn có header CORS cho website.
+# SecurityHeaders (TASK 03 — WEB10) thêm X-Content-Type-Options, X-Frame-Options,
+# Referrer-Policy, CSP, Cache-Control: no-store cho endpoint cá nhân…
 app.add_middleware(PublicCacheMiddleware)
+app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(RequestIDMiddleware)
 app.add_middleware(
     CORSMiddleware,

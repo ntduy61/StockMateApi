@@ -51,7 +51,10 @@ def get_Company_Realtime_Price(symbol: str):
 
         return {
             "Gia": data.get("Gia"),
-            "GiaThamChieu": data.get("GiaThamChieu")
+            "GiaThamChieu": data.get("GiaThamChieu"),
+            # ADMIN05C: thời điểm dữ liệu theo CafeF (ms epoch) để chống ghi đè
+            # giá mới bằng dữ liệu cũ. Script cũ chỉ đọc Gia/GiaThamChieu ⇒ an toàn.
+            "ThoiGian": data.get("ThoiGian"),
         }
 
     except HttpError as exc:
@@ -157,6 +160,10 @@ def get_price_stock():
             ]
 
             for future in as_completed(futures):
+                # ADMIN05C: checkpoint hợp tác (hủy/timeout/lease) khi chạy trong job engine.
+                from app.services import sync_control
+
+                sync_control.tick()
                 result = future.result()
 
                 if result is None:
